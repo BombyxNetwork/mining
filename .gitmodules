@@ -1,0 +1,3 @@
+[submodule "bombyx"]
+	path = bombyx
+	url = https://github.com/BombyxNetwork/bombyx.git

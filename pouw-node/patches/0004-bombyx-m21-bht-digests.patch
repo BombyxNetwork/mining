@@ -1,0 +1,474 @@
+Bombyx M21: BHT-model hash lengths for the Pearl zk-pow v2 fork (applies after 0001-0003).
+Base: Pearl commit c205b5e5737f4ba5a82b37464a9b46d1860519a9 (ISC, see /pearl/LICENSE).
+Poseidon digest = sponge capacity = 6 elements (rate 6), outer Blake3 48 bytes (XOF), outer challenger
+capacity 6, public-data commitment expanded to 6 elements.
+
+diff -ruN a/plonky2/plonky2/src/gates/poseidon.rs b/plonky2/plonky2/src/gates/poseidon.rs
+--- a/plonky2/plonky2/src/gates/poseidon.rs	2026-12-07 00:01:53
++++ b/plonky2/plonky2/src/gates/poseidon.rs	2026-12-08 21:18:29
+@@ -14,7 +14,7 @@
+ use crate::gates::gate::Gate;
+ use crate::gates::poseidon_mds::PoseidonMdsGate;
+ use crate::gates::util::StridedConstraintConsumer;
+-use crate::hash::hash_types::RichField;
++use crate::hash::hash_types::{RichField, NUM_HASH_OUT_ELTS};
+ use crate::hash::poseidon;
+ use crate::hash::poseidon::{Poseidon, SPONGE_WIDTH};
+ use crate::iop::ext_target::ExtensionTarget;
+@@ -30,8 +30,8 @@
+ /// Evaluates a full Poseidon permutation with 12 state elements.
+ ///
+ /// This also has some extra features to make it suitable for efficiently verifying Merkle proofs.
+-/// It has a flag which can be used to swap the first four inputs with the next four, for ordering
+-/// sibling digests.
++/// It has a flag which can be used to swap the first `NUM_HASH_OUT_ELTS` inputs with the next
++/// `NUM_HASH_OUT_ELTS`, for ordering sibling digests (Bombyx M21: digest length is a parameter).
+ #[derive(Debug, Default)]
+ pub struct PoseidonGate<F: RichField + Extendable<D>, const D: usize>(PhantomData<F>);
+ 
+@@ -56,13 +56,13 @@
+ 
+     const START_DELTA: usize = 2 * SPONGE_WIDTH + 1;
+ 
+-    /// A wire which stores `swap * (input[i + 4] - input[i])`; used to compute the swapped inputs.
++    /// A wire which stores `swap * (input[i + NUM_HASH_OUT_ELTS] - input[i])`; used to compute the swapped inputs.
+     const fn wire_delta(i: usize) -> usize {
+-        assert!(i < 4);
++        assert!(i < NUM_HASH_OUT_ELTS);
+         Self::START_DELTA + i
+     }
+ 
+-    const START_FULL_0: usize = Self::START_DELTA + 4;
++    const START_FULL_0: usize = Self::START_DELTA + NUM_HASH_OUT_ELTS;
+ 
+     /// A wire which stores the input of the `i`-th S-box of the `round`-th round of the first set
+     /// of full rounds.
+@@ -126,23 +126,23 @@
+         constraints.push(swap * (swap - F::Extension::ONE));
+ 
+         // Assert that each delta wire is set properly: `delta_i = swap * (rhs - lhs)`.
+-        for i in 0..4 {
++        for i in 0..NUM_HASH_OUT_ELTS {
+             let input_lhs = vars.local_wires[Self::wire_input(i)];
+-            let input_rhs = vars.local_wires[Self::wire_input(i + 4)];
++            let input_rhs = vars.local_wires[Self::wire_input(i + NUM_HASH_OUT_ELTS)];
+             let delta_i = vars.local_wires[Self::wire_delta(i)];
+             constraints.push(swap * (input_rhs - input_lhs) - delta_i);
+         }
+ 
+         // Compute the possibly-swapped input layer.
+         let mut state = [F::Extension::ZERO; SPONGE_WIDTH];
+-        for i in 0..4 {
++        for i in 0..NUM_HASH_OUT_ELTS {
+             let delta_i = vars.local_wires[Self::wire_delta(i)];
+             let input_lhs = Self::wire_input(i);
+-            let input_rhs = Self::wire_input(i + 4);
++            let input_rhs = Self::wire_input(i + NUM_HASH_OUT_ELTS);
+             state[i] = vars.local_wires[input_lhs] + delta_i;
+-            state[i + 4] = vars.local_wires[input_rhs] - delta_i;
++            state[i + NUM_HASH_OUT_ELTS] = vars.local_wires[input_rhs] - delta_i;
+         }
+-        for i in 8..SPONGE_WIDTH {
++        for i in 2 * NUM_HASH_OUT_ELTS..SPONGE_WIDTH {
+             state[i] = vars.local_wires[Self::wire_input(i)];
+         }
+ 
+@@ -211,23 +211,23 @@
+         yield_constr.one(swap * swap.sub_one());
+ 
+         // Assert that each delta wire is set properly: `delta_i = swap * (rhs - lhs)`.
+-        for i in 0..4 {
++        for i in 0..NUM_HASH_OUT_ELTS {
+             let input_lhs = vars.local_wires[Self::wire_input(i)];
+-            let input_rhs = vars.local_wires[Self::wire_input(i + 4)];
++            let input_rhs = vars.local_wires[Self::wire_input(i + NUM_HASH_OUT_ELTS)];
+             let delta_i = vars.local_wires[Self::wire_delta(i)];
+             yield_constr.one(swap * (input_rhs - input_lhs) - delta_i);
+         }
+ 
+         // Compute the possibly-swapped input layer.
+         let mut state = [F::ZERO; SPONGE_WIDTH];
+-        for i in 0..4 {
++        for i in 0..NUM_HASH_OUT_ELTS {
+             let delta_i = vars.local_wires[Self::wire_delta(i)];
+             let input_lhs = Self::wire_input(i);
+-            let input_rhs = Self::wire_input(i + 4);
++            let input_rhs = Self::wire_input(i + NUM_HASH_OUT_ELTS);
+             state[i] = vars.local_wires[input_lhs] + delta_i;
+-            state[i + 4] = vars.local_wires[input_rhs] - delta_i;
++            state[i + NUM_HASH_OUT_ELTS] = vars.local_wires[input_rhs] - delta_i;
+         }
+-        for i in 8..SPONGE_WIDTH {
++        for i in 2 * NUM_HASH_OUT_ELTS..SPONGE_WIDTH {
+             state[i] = vars.local_wires[Self::wire_input(i)];
+         }
+ 
+@@ -298,9 +298,9 @@
+         constraints.push(builder.mul_sub_extension(swap, swap, swap));
+ 
+         // Assert that each delta wire is set properly: `delta_i = swap * (rhs - lhs)`.
+-        for i in 0..4 {
++        for i in 0..NUM_HASH_OUT_ELTS {
+             let input_lhs = vars.local_wires[Self::wire_input(i)];
+-            let input_rhs = vars.local_wires[Self::wire_input(i + 4)];
++            let input_rhs = vars.local_wires[Self::wire_input(i + NUM_HASH_OUT_ELTS)];
+             let delta_i = vars.local_wires[Self::wire_delta(i)];
+             let diff = builder.sub_extension(input_rhs, input_lhs);
+             constraints.push(builder.mul_sub_extension(swap, diff, delta_i));
+@@ -308,14 +308,14 @@
+ 
+         // Compute the possibly-swapped input layer.
+         let mut state = [builder.zero_extension(); SPONGE_WIDTH];
+-        for i in 0..4 {
++        for i in 0..NUM_HASH_OUT_ELTS {
+             let delta_i = vars.local_wires[Self::wire_delta(i)];
+             let input_lhs = vars.local_wires[Self::wire_input(i)];
+-            let input_rhs = vars.local_wires[Self::wire_input(i + 4)];
++            let input_rhs = vars.local_wires[Self::wire_input(i + NUM_HASH_OUT_ELTS)];
+             state[i] = builder.add_extension(input_lhs, delta_i);
+-            state[i + 4] = builder.sub_extension(input_rhs, delta_i);
++            state[i + NUM_HASH_OUT_ELTS] = builder.sub_extension(input_rhs, delta_i);
+         }
+-        for i in 8..SPONGE_WIDTH {
++        for i in 2 * NUM_HASH_OUT_ELTS..SPONGE_WIDTH {
+             state[i] = vars.local_wires[Self::wire_input(i)];
+         }
+ 
+@@ -416,7 +416,7 @@
+             + poseidon::N_PARTIAL_ROUNDS
+             + SPONGE_WIDTH
+             + 1
+-            + 4
++            + NUM_HASH_OUT_ELTS
+     }
+ }
+ 
+@@ -458,14 +458,14 @@
+         let swap_value = witness.get_wire(local_wire(PoseidonGate::<F, D>::WIRE_SWAP));
+         debug_assert!(swap_value == F::ZERO || swap_value == F::ONE);
+ 
+-        for i in 0..4 {
+-            let delta_i = swap_value * (state[i + 4] - state[i]);
++        for i in 0..NUM_HASH_OUT_ELTS {
++            let delta_i = swap_value * (state[i + NUM_HASH_OUT_ELTS] - state[i]);
+             out_buffer.set_wire(local_wire(PoseidonGate::<F, D>::wire_delta(i)), delta_i)?;
+         }
+ 
+         if swap_value == F::ONE {
+-            for i in 0..4 {
+-                state.swap(i, 4 + i);
++            for i in 0..NUM_HASH_OUT_ELTS {
++                state.swap(i, NUM_HASH_OUT_ELTS + i);
+             }
+         }
+ 
+diff -ruN a/plonky2/plonky2/src/hash/blake3_perm.rs b/plonky2/plonky2/src/hash/blake3_perm.rs
+--- a/plonky2/plonky2/src/hash/blake3_perm.rs	2026-12-07 00:01:53
++++ b/plonky2/plonky2/src/hash/blake3_perm.rs	2026-12-08 21:19:27
+@@ -6,8 +6,10 @@
+ use crate::plonk::config::Hasher;
+ use crate::util::serialization::Write;
+ 
+-pub const SPONGE_RATE: usize = 8;
+-pub const SPONGE_CAPACITY: usize = 4;
++// Bombyx M21: the Fiat–Shamir state carried between duplex calls is the capacity part; size it
++// like the Poseidon sponge (6 × 64 bits) instead of Pearl's 4.
++pub const SPONGE_CAPACITY: usize = crate::hash::hash_types::NUM_HASH_OUT_ELTS;
++pub const SPONGE_RATE: usize = 12 - SPONGE_CAPACITY;
+ pub const SPONGE_WIDTH: usize = SPONGE_RATE + SPONGE_CAPACITY;
+ 
+ /// Blake3 pseudo-permutation used in the challenger.
+@@ -102,13 +104,18 @@
+     fn hash_no_pad(input: &[F]) -> Self::Hash {
+         let mut buffer = Vec::with_capacity(input.len() * F::BITS.div_ceil(8));
+         buffer.write_field_vec(input).unwrap();
+-        BytesHash(blake3::hash(&buffer).as_bytes()[..N].try_into().unwrap())
++        let mut out = [0u8; N];
++        blake3::Hasher::new().update(&buffer).finalize_xof().fill(&mut out);
++        BytesHash(out)
+     }
+ 
+     fn two_to_one(left: Self::Hash, right: Self::Hash) -> Self::Hash {
+         let mut hasher = blake3::Hasher::new();
+         hasher.update(&left.0);
+         hasher.update(&right.0);
+-        BytesHash(hasher.finalize().as_bytes()[..N].try_into().unwrap())
++        // Bombyx M21: XOF so N may exceed 32; for N ≤ 32 the bytes equal the truncated hash.
++        let mut out = [0u8; N];
++        hasher.finalize_xof().fill(&mut out);
++        BytesHash(out)
+     }
+ }
+diff -ruN a/plonky2/plonky2/src/hash/hash_types.rs b/plonky2/plonky2/src/hash/hash_types.rs
+--- a/plonky2/plonky2/src/hash/hash_types.rs	2026-12-07 00:01:53
++++ b/plonky2/plonky2/src/hash/hash_types.rs	2026-12-08 21:19:27
+@@ -20,7 +20,10 @@
+ 
+ impl RichField for GoldilocksField {}
+ 
+-pub const NUM_HASH_OUT_ELTS: usize = 4;
++/// Bombyx M21: digest length in Goldilocks elements (Pearl/plonky2 original: 4 = 256 bits).
++/// Every Poseidon sponge uses capacity = `NUM_HASH_OUT_ELTS`, so a collision on either the
++/// digest or the capacity costs the same; 6 elements = 384 bits (BHT quantum collision ≈ 2^128).
++pub const NUM_HASH_OUT_ELTS: usize = 6;
+ 
+ /// Represents a ~256 bit hash output.
+ #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+@@ -76,12 +79,7 @@
+         R: rand::RngCore + ?Sized,
+     {
+         Self {
+-            elements: [
+-                F::sample(rng),
+-                F::sample(rng),
+-                F::sample(rng),
+-                F::sample(rng),
+-            ],
++            elements: core::array::from_fn(|_| F::sample(rng)),
+         }
+     }
+ }
+diff -ruN a/plonky2/plonky2/src/hash/poseidon.rs b/plonky2/plonky2/src/hash/poseidon.rs
+--- a/plonky2/plonky2/src/hash/poseidon.rs	2026-12-07 00:01:53
++++ b/plonky2/plonky2/src/hash/poseidon.rs	2026-12-08 21:19:27
+@@ -20,8 +20,10 @@
+ use crate::plonk::circuit_builder::CircuitBuilder;
+ use crate::plonk::config::{AlgebraicHasher, Hasher};
+ 
+-pub const SPONGE_RATE: usize = 8;
+-pub const SPONGE_CAPACITY: usize = 4;
++// Bombyx M21: width stays 12 (same permutation and round constants); capacity grows with the
++// digest so the sponge's generic collision bound matches the digest's.
++pub const SPONGE_CAPACITY: usize = crate::hash::hash_types::NUM_HASH_OUT_ELTS;
++pub const SPONGE_RATE: usize = 12 - SPONGE_CAPACITY;
+ pub const SPONGE_WIDTH: usize = SPONGE_RATE + SPONGE_CAPACITY;
+ 
+ // The number of full rounds and partial rounds is given by the
+@@ -873,7 +875,7 @@
+ #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+ pub struct PoseidonHash;
+ impl<F: RichField> Hasher<F> for PoseidonHash {
+-    const HASH_SIZE: usize = 4 * 8;
++    const HASH_SIZE: usize = crate::hash::hash_types::NUM_HASH_OUT_ELTS * 8;
+     type Hash = HashOut<F>;
+     type Permutation = PoseidonPermutation<F>;
+ 
+diff -ruN a/plonky2/plonky2/src/iop/challenger.rs b/plonky2/plonky2/src/iop/challenger.rs
+--- a/plonky2/plonky2/src/iop/challenger.rs	2026-12-07 00:01:53
++++ b/plonky2/plonky2/src/iop/challenger.rs	2026-12-08 21:20:26
+@@ -97,12 +97,7 @@
+ 
+     pub fn get_hash(&mut self) -> HashOut<F> {
+         HashOut {
+-            elements: [
+-                self.get_challenge(),
+-                self.get_challenge(),
+-                self.get_challenge(),
+-                self.get_challenge(),
+-            ],
++            elements: core::array::from_fn(|_| self.get_challenge()),
+         }
+     }
+ 
+@@ -249,12 +244,7 @@
+ 
+     pub fn get_hash(&mut self, builder: &mut CircuitBuilder<F, D>) -> HashOutTarget {
+         HashOutTarget {
+-            elements: [
+-                self.get_challenge(builder),
+-                self.get_challenge(builder),
+-                self.get_challenge(builder),
+-                self.get_challenge(builder),
+-            ],
++            elements: core::array::from_fn(|_| self.get_challenge(builder)),
+         }
+     }
+ 
+diff -ruN a/plonky2/plonky2/src/plonk/circuit_builder.rs b/plonky2/plonky2/src/plonk/circuit_builder.rs
+--- a/plonky2/plonky2/src/plonk/circuit_builder.rs	2026-12-07 00:01:53
++++ b/plonky2/plonky2/src/plonk/circuit_builder.rs	2026-12-08 21:20:26
+@@ -341,13 +341,13 @@
+ 
+     /// Adds a new `HashOutTarget`.
+     pub fn add_virtual_hash(&mut self) -> HashOutTarget {
+-        HashOutTarget::from(self.add_virtual_target_arr::<4>())
++        HashOutTarget::from(self.add_virtual_target_arr::<{ crate::hash::hash_types::NUM_HASH_OUT_ELTS }>())
+     }
+ 
+     /// Registers a new `HashOutTarget` as a public input, adding
+     /// internally `NUM_HASH_OUT_ELTS` virtual targets.
+     pub fn add_virtual_hash_public_input(&mut self) -> HashOutTarget {
+-        HashOutTarget::from(self.add_virtual_public_input_arr::<4>())
++        HashOutTarget::from(self.add_virtual_public_input_arr::<{ crate::hash::hash_types::NUM_HASH_OUT_ELTS }>())
+     }
+ 
+     /// Adds a new `MerkleCapTarget`, consisting in `1 << cap_height` `HashOutTarget`.
+diff -ruN a/plonky2/plonky2/src/plonk/circuit_data.rs b/plonky2/plonky2/src/plonk/circuit_data.rs
+--- a/plonky2/plonky2/src/plonk/circuit_data.rs	2026-12-07 00:01:53
++++ b/plonky2/plonky2/src/plonk/circuit_data.rs	2026-12-08 21:19:27
+@@ -100,7 +100,8 @@
+     /// A typical recursion config, without zero-knowledge, targeting ~100 bit security.
+     pub const fn standard_recursion_config() -> Self {
+         Self {
+-            num_wires: 135,
++            // Bombyx M21: PoseidonGate uses 131 + NUM_HASH_OUT_ELTS wires (135 for Pearl's 4).
++            num_wires: 131 + crate::hash::hash_types::NUM_HASH_OUT_ELTS,
+             num_routed_wires: 80,
+             num_constants: 2,
+             use_base_arithmetic_gate: true,
+diff -ruN a/plonky2/plonky2/src/plonk/config.rs b/plonky2/plonky2/src/plonk/config.rs
+--- a/plonky2/plonky2/src/plonk/config.rs	2026-12-08 14:07:35
++++ b/plonky2/plonky2/src/plonk/config.rs	2026-12-08 21:19:27
+@@ -147,6 +147,20 @@
+     type InnerHasher = PoseidonHash;
+ }
+ 
++/// Bombyx M21: outer (native-verified) Merkle/digest length in bytes. ≥ 38 bytes keeps the BHT
++/// quantum collision bound ≥ 2^100.
++pub const OUTER_HASH_BYTES: usize = 48;
++
++/// Bombyx M21: `OUTER_HASH_BYTES`-byte Blake3 (XOF) over the Goldilocks quartic extension.
++#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
++pub struct Blake3WideGoldilocksD4Config;
++impl GenericConfig<4> for Blake3WideGoldilocksD4Config {
++    type F = GoldilocksField;
++    type FE = QuarticExtension<Self::F>;
++    type Hasher = Blake3Hash<OUTER_HASH_BYTES>;
++    type InnerHasher = PoseidonHash;
++}
++
+ /// Configuration using truncated Blake3 over the Goldilocks field.
+ #[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+ pub struct Blake3GoldilocksConfig;
+diff -ruN a/plonky2/plonky2/src/recursion/dummy_circuit.rs b/plonky2/plonky2/src/recursion/dummy_circuit.rs
+--- a/plonky2/plonky2/src/recursion/dummy_circuit.rs	2026-12-07 00:01:53
++++ b/plonky2/plonky2/src/recursion/dummy_circuit.rs	2026-12-08 21:20:26
+@@ -214,7 +214,7 @@
+         let verifier_data_target = VerifierCircuitTarget {
+             constants_sigmas_cap: MerkleCapTarget(vec![]),
+             circuit_digest: HashOutTarget {
+-                elements: [Target::default(); 4],
++                elements: [Target::default(); crate::hash::hash_types::NUM_HASH_OUT_ELTS],
+             },
+         };
+ 
+diff -ruN a/plonky2/plonky2/src/util/serialization/mod.rs b/plonky2/plonky2/src/util/serialization/mod.rs
+--- a/plonky2/plonky2/src/util/serialization/mod.rs	2026-12-07 00:01:53
++++ b/plonky2/plonky2/src/util/serialization/mod.rs	2026-12-08 21:20:26
+@@ -279,7 +279,7 @@
+     /// Reads a HashOutTarget value from `self`.
+     #[inline]
+     fn read_target_hash(&mut self) -> IoResult<HashOutTarget> {
+-        let mut elements = [Target::wire(0, 0); 4];
++        let mut elements = [Target::wire(0, 0); crate::hash::hash_types::NUM_HASH_OUT_ELTS];
+         for e in elements.iter_mut() {
+             *e = self.read_target()?;
+         }
+diff -ruN a/zk-pow/src/v1/api/proof_utils.rs b/zk-pow/src/v1/api/proof_utils.rs
+--- a/zk-pow/src/v1/api/proof_utils.rs	2026-12-07 00:01:53
++++ b/zk-pow/src/v1/api/proof_utils.rs	2026-12-08 21:20:54
+@@ -991,9 +991,8 @@
+         .concat();
+         let hash = blake3_digest(&input, None);
+ 
+-        HashOut {
+-            elements: hash256_to_goldilocks_quartet(&hash),
+-        }
++        // Bombyx M21: v1 is not used by Bombyx; zero-pad to the longer digest so it still compiles.
++        HashOut::from_partial(&hash256_to_goldilocks_quartet(&hash))
+     }
+ }
+ 
+diff -ruN a/zk-pow/src/v2/api/proof_utils.rs b/zk-pow/src/v2/api/proof_utils.rs
+--- a/zk-pow/src/v2/api/proof_utils.rs	2026-12-08 14:07:35
++++ b/zk-pow/src/v2/api/proof_utils.rs	2026-12-08 21:19:27
+@@ -81,7 +81,26 @@
+     target
+ }
+ 
++/// Bombyx M21: expand the public-data preimage to `NUM_HASH_OUT_ELTS` field elements with the
++/// Blake3 XOF, 16 bytes per element reduced mod p (bias ≤ 2^-64 per element), so the commitment
++/// has the same ≈ 64·NUM bits as every other digest.
++fn public_data_to_hash_out(input: &[u8]) -> HashOut<GoldilocksField> {
++    use plonky2::hash::hash_types::NUM_HASH_OUT_ELTS;
++    let mut xof = blake3::Hasher::new_derive_key("bombyx m21 pearl v2 public data commitment");
++    xof.update(input);
++    let mut buf = [0u8; 16 * NUM_HASH_OUT_ELTS];
++    xof.finalize_xof().fill(&mut buf);
++    let p = GoldilocksField::ORDER as u128;
++    HashOut {
++        elements: core::array::from_fn(|i| {
++            let w = u128::from_le_bytes(buf[16 * i..16 * i + 16].try_into().unwrap());
++            GoldilocksField::from_canonical_u64((w % p) as u64)
++        }),
++    }
++}
++
+ /// Reduce a 32-byte hash into 4 Goldilocks field elements with minimal collision.
++#[allow(dead_code)]
+ fn hash256_to_goldilocks_quartet(hash: &[u8; 32]) -> [GoldilocksField; 4] {
+     let p = U256::from(GoldilocksField::ORDER);
+     let p4 = p * p * p * p;
+@@ -1413,11 +1432,7 @@
+             &rate_bytes[..],
+         ]
+         .concat();
+-        let hash = blake3_digest(&input, None);
+-
+-        Ok(HashOut {
+-            elements: hash256_to_goldilocks_quartet(&hash),
+-        })
++        Ok(public_data_to_hash_out(&input))
+     }
+ }
+ 
+diff -ruN a/zk-pow/src/v2/circuit/circuit_utils.rs b/zk-pow/src/v2/circuit/circuit_utils.rs
+--- a/zk-pow/src/v2/circuit/circuit_utils.rs	2026-12-08 14:07:35
++++ b/zk-pow/src/v2/circuit/circuit_utils.rs	2026-12-08 21:19:27
+@@ -126,7 +126,8 @@
+ pub fn build_recursion_config(rate_bits: usize, pow_bits: usize, stage: usize, is_zk: bool) -> CircuitConfig {
+     debug_assert!(rate_bits >= 3);
+     CircuitConfig {
+-        num_wires: 135,
++        // Bombyx M21: PoseidonGate needs 131 + NUM_HASH_OUT_ELTS wires.
++        num_wires: 131 + plonky2::hash::hash_types::NUM_HASH_OUT_ELTS,
+         // Bombyx M3b: D=4 interpolation gates for arity-2^4 FRI need ≥ 73 routed wires.
+         num_routed_wires: ROUTED_WIRES[stage - 1],
+         num_constants: 2,
+diff -ruN a/zk-pow/src/v2/circuit/pearl_circuit.rs b/zk-pow/src/v2/circuit/pearl_circuit.rs
+--- a/zk-pow/src/v2/circuit/pearl_circuit.rs	2026-12-08 14:07:35
++++ b/zk-pow/src/v2/circuit/pearl_circuit.rs	2026-12-08 21:19:27
+@@ -100,7 +100,7 @@
+     plonk::{
+         circuit_builder::CircuitBuilder,
+         circuit_data::VerifierCircuitTarget,
+-        config::{Blake3x32GoldilocksD4Config, PoseidonGoldilocksD4Config},
++        config::{Blake3WideGoldilocksD4Config, PoseidonGoldilocksD4Config},
+         proof::CompactProofWithPublicInputs,
+     },
+     util::{serialization::Write, timing::TimingTree},
+@@ -133,8 +133,9 @@
+ pub const EXT_DEGREE: usize = 4;
+ pub type ExtField = QuarticExtension<GoldilocksField>;
+ pub type InnerConfig = PoseidonGoldilocksD4Config;
+-/// Final (native-verified) layer: full 32-byte Blake3 instead of Pearl's 27-byte truncation.
+-pub type OuterConfig = Blake3x32GoldilocksD4Config;
++/// Final (native-verified) layer: `OUTER_HASH_BYTES`-byte Blake3 (Bombyx M21; Pearl: 27 bytes,
++/// M3b: 32 bytes).
++pub type OuterConfig = Blake3WideGoldilocksD4Config;
+ /// Repetitions of base-field (64-bit) challenges in the two Plonky2 recursion layers
+ /// (permutation betas/gammas, constraint alphas). Each repetition contributes
+ /// 64 − log2(routed_wires · rows) ≈ 42 bits (stage 1: 80 · 2^16); 5 → 208 classical bits.
+diff -ruN a/zk-pow/src/v4/circuit/driver.rs b/zk-pow/src/v4/circuit/driver.rs
+--- a/zk-pow/src/v4/circuit/driver.rs	2026-12-07 00:01:53
++++ b/zk-pow/src/v4/circuit/driver.rs	2026-12-08 21:20:54
+@@ -262,7 +262,8 @@
+         *element = F::from_canonical_u64((value % p).as_u64());
+         value /= p;
+     }
+-    HashOut { elements }
++    // Bombyx M21: v4 is not used by Bombyx; zero-pad to the longer digest so it still compiles.
++    HashOut::from_partial(&elements)
+ }
+ 
+ /// The device-specific Matmul AIR of one FP8 statement. It owns the geometry the AIR

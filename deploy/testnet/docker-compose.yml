@@ -1,0 +1,44 @@
+x-img: &img
+  image: ${BOMBYX_IMAGE:-bombyx-pouw-node:local}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp]
+  restart: unless-stopped
+  secrets: [rpc_password]
+
+services:
+  node:
+    <<: *img
+    entrypoint: ["/bombyx/chain/pouw-node/target/release/bombyxd-pouw", "--network", "testnet"]
+    command: >-
+      --data /data/bombyx-testnet.redb run
+      --listen 0.0.0.0:18444 --json-rpc 127.0.0.1:18445 --rpc-user service --rpc-password-file /run/secrets/rpc_password
+      ${SEEDS:-}
+    volumes: [bombyx-data:/data]
+    ports: ["18444:18444", "18460:18460"]
+
+  prover:
+    <<: *img
+    network_mode: "service:node"
+    depends_on: [node]
+    entrypoint: ["/bombyx/chain/pouw-node/target/release/bombyx-prover-pouw"]
+    command: ["--rpc", "127.0.0.1:18445", "--rpc-user", "service", "--rpc-password-file", "/run/secrets/rpc_password", "--payee", "${MINER_ADDRESS:-}"]
+    profiles: [solo]
+
+  pool:
+    <<: *img
+    network_mode: "service:node"
+    depends_on: [node]
+    entrypoint: ["/bombyx/chain/pouw-node/target/release/bombyx-pool-pouw"]
+    command: >-
+      serve --rpc 127.0.0.1:18445 --rpc-user service --rpc-password-file /run/secrets/rpc_password --listen 0.0.0.0:18460
+      --key /data/pool.key --data /data/pool.redb --payout
+    volumes: [bombyx-data:/data]
+    profiles: [pool]
+
+volumes:
+  bombyx-data:
+
+secrets:
+  rpc_password: {file: ./rpc-password.local}

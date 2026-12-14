@@ -1,0 +1,24 @@
+# Inference-mining worker (CPU reference) on top of bombyx-pouw-node.
+# Build: scripts/build-images.sh worker
+ARG BASE=bombyx-pouw-node:m13
+FROM ${BASE}
+
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /opt/worker \
+ && /opt/worker/bin/pip install --no-cache-dir --only-binary=:all: \
+      filelock typing-extensions sympy==1.13.1 networkx jinja2 fsspec \
+      transformers==4.51.3 numpy==1.26.4 pytest==8.3.4
+RUN /opt/worker/bin/pip install --no-cache-dir --no-deps --timeout 300 --retries 10 \
+      --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 \
+ && /opt/worker/bin/pip check
+ENV PATH=/opt/worker/bin:$PATH
+
+WORKDIR /bombyx/chain/pouw-node
+RUN --network=none cargo build --release --locked -p bombyx-native \
+ && cp target/release/libbombyx_native.so "$(python3 -c 'import site; print(site.getsitepackages()[0])')/bombyx_native.abi3.so" \
+ && python3 -c "import bombyx_native; print('bombyx_native', bombyx_native.minable(128, 2048, 2048))"
+
+COPY . /bombyx/worker
+ENV PYTHONPATH=/bombyx/worker
+WORKDIR /bombyx/worker
+RUN --network=none python3 -m bombyx_worker --help >/dev/null

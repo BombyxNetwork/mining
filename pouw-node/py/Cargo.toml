@@ -1,0 +1,20 @@
+[package]
+name = "bombyx-native"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "bombyx_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+bombyx-pouw-node = { path = ".." }
+bombyx-prover = { path = "../../crates/bombyx-prover", default-features = false }
+bombyx-consensus = { path = "../../crates/bombyx-consensus" }
+bombyx-primitives = { path = "../../crates/bombyx-primitives" }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py311"] }
+
+[lints.clippy]
+unwrap_used = "warn"

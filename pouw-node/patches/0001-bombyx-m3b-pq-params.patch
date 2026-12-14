@@ -1,0 +1,632 @@
+Bombyx M3b: Pearl zk-pow v2 at >= 100-bit quantum (conjectured) security.
+Base: Pearl commit c205b5e5737f4ba5a82b37464a9b46d1860519a9 (ISC, see /pearl/LICENSE).
+Apply in /pearl with `patch -p1`.
+
+ * plonky2: Goldilocks quartic-extension configs (Poseidon inner, Blake3-32 outer);
+   Blake3 grinding fast path also for the new outer config.
+ * starky: generic-D evaluation of columns at zeta / g*zeta (Pearl's fork asserted D = 2).
+ * zk-pow v2: EXT_DEGREE = 4, SECURITY_BITS = 200, recursion challenges x5, STARK x6,
+   80 routed wires, stage (rate, pow) = (2,20) (3,20) (5,25); zeta is 4 field elements on the wire.
+ * compat tests: same AIR fingerprint; v2 proof fixtures are regenerated at image build.
+
+diff -ruN a/plonky2/plonky2/src/fri/prover.rs b/plonky2/plonky2/src/fri/prover.rs
+--- a/plonky2/plonky2/src/fri/prover.rs
++++ b/plonky2/plonky2/src/fri/prover.rs
+@@ -16,7 +16,7 @@
+ use crate::hash::hashing::PlonkyPermutation;
+ use crate::hash::merkle_tree::MerkleTree;
+ use crate::iop::challenger::Challenger;
+-use crate::plonk::config::{Blake3GoldilocksConfig, GenericConfig, Hasher};
++use crate::plonk::config::{Blake3GoldilocksConfig, Blake3x32GoldilocksD4Config, GenericConfig, Hasher};
+ use crate::plonk::plonk_common::reduce_with_powers;
+ use crate::timed;
+ use crate::util::fft_par::coset_fft_par;
+@@ -207,7 +207,10 @@
+     // Assert RATE=8 since permute_n::<8>() is hardcoded below
+     debug_assert_eq!(<C::Hasher as Hasher<F>>::Permutation::RATE, 8);
+ 
+-    let pow_witness = if TypeId::of::<C>() == TypeId::of::<Blake3GoldilocksConfig>() {
++    // Both Blake3 configs share Blake3Permutation as the challenger, which is all the fast path uses.
++    let pow_witness = if TypeId::of::<C>() == TypeId::of::<Blake3GoldilocksConfig>()
++        || TypeId::of::<C>() == TypeId::of::<Blake3x32GoldilocksD4Config>()
++    {
+         blake3_pow::find_witness::<F, _>(
+             duplex_intermediate_state,
+             witness_input_pos,
+diff -ruN a/plonky2/plonky2/src/plonk/config.rs b/plonky2/plonky2/src/plonk/config.rs
+--- a/plonky2/plonky2/src/plonk/config.rs
++++ b/plonky2/plonky2/src/plonk/config.rs
+@@ -14,6 +14,7 @@
+ use serde::Serialize;
+ 
+ use crate::field::extension::quadratic::QuadraticExtension;
++use crate::field::extension::quartic::QuarticExtension;
+ use crate::field::extension::{Extendable, FieldExtension};
+ use crate::field::goldilocks_field::GoldilocksField;
+ use crate::hash::blake3_perm::Blake3Hash;
+@@ -123,6 +124,26 @@
+     type F = GoldilocksField;
+     type FE = QuadraticExtension<Self::F>;
+     type Hasher = KeccakHash<27>;
++    type InnerHasher = PoseidonHash;
++}
++
++/// Bombyx M3b: Poseidon over the Goldilocks quartic extension (|F_ext| ≈ 2^256).
++#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Serialize)]
++pub struct PoseidonGoldilocksD4Config;
++impl GenericConfig<4> for PoseidonGoldilocksD4Config {
++    type F = GoldilocksField;
++    type FE = QuarticExtension<Self::F>;
++    type Hasher = PoseidonHash;
++    type InnerHasher = PoseidonHash;
++}
++
++/// Bombyx M3b: full 32-byte Blake3 over the Goldilocks quartic extension.
++#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
++pub struct Blake3x32GoldilocksD4Config;
++impl GenericConfig<4> for Blake3x32GoldilocksD4Config {
++    type F = GoldilocksField;
++    type FE = QuarticExtension<Self::F>;
++    type Hasher = Blake3Hash<32>;
+     type InnerHasher = PoseidonHash;
+ }
+ 
+diff -ruN a/plonky2/starky/src/verifier.rs b/plonky2/starky/src/verifier.rs
+--- a/plonky2/starky/src/verifier.rs
++++ b/plonky2/starky/src/verifier.rs
+@@ -84,8 +84,10 @@
+     point: F::Extension,
+     omega_pows: Option<&[F]>,
+ ) -> Vec<F::Extension> {
+-    // Impl specific to D=2.
+-    const { assert!(D == 2, "eval_columns_at_zeta_and_next only supports D=2") };
++    // The fast path below is specific to D=2 (norms in the base field). Bombyx M3b runs D=4.
++    if D != 2 {
++        return eval_columns_at_zeta_and_next_generic::<F, D>(columns, point, omega_pows);
++    }
+ 
+     if columns.is_empty() {
+         return vec![];
+@@ -228,6 +230,59 @@
+             scale * sum
+         })
+         .collect()
++}
++
++/// Bombyx M3b: extension-degree-generic barycentric evaluation, same contract as
++/// [`eval_columns_at_zeta_and_next_impl`]: returns `[f_0(z), .., f_{c-1}(z), f_0(gz), .., f_{c-1}(gz)]`.
++///
++/// `f(z) = (z^n - 1)/n · Σ_i y_i·w_i` and `f(gz) = (z^n - 1)/n · Σ_i y_{i+1}·w_i` with
++/// `w_i = ω^i / (z - ω^i)`; weights are computed in the extension field with one batch inversion.
++fn eval_columns_at_zeta_and_next_generic<F: RichField + Extendable<D>, const D: usize>(
++    columns: &[&PolynomialValues<F>],
++    point: F::Extension,
++    omega_pows: Option<&[F]>,
++) -> Vec<F::Extension> {
++    if columns.is_empty() {
++        return vec![];
++    }
++    let n = columns[0].len();
++    assert!(n.is_power_of_two() && columns.iter().all(|c| c.len() == n));
++    let lg_n = log2_strict(n);
++    let roots: Vec<F> = match omega_pows {
++        Some(r) => {
++            assert_eq!(r.len(), n, "caller-provided omega_pows length mismatch");
++            r.to_vec()
++        }
++        None => F::primitive_root_of_unity(lg_n).powers().take(n).collect(),
++    };
++    let zn_minus_one = point.exp_power_of_2(lg_n) - F::Extension::ONE;
++    if zn_minus_one.is_zero() {
++        // z is in the trace subgroup (only possible for a base-field z): read values directly.
++        if let Some(j) = roots.iter().position(|&w| F::Extension::from(w) == point) {
++            let mut v: Vec<_> = columns.iter().map(|c| F::Extension::from(c.values[j])).collect();
++            v.extend(columns.iter().map(|c| F::Extension::from(c.values[(j + 1) % n])));
++            return v;
++        }
++    }
++    let denoms: Vec<F::Extension> = roots.par_iter().map(|&w| point - F::Extension::from(w)).collect();
++    let mut weights = F::Extension::batch_multiplicative_inverse(&denoms);
++    weights.par_iter_mut().zip(roots.par_iter()).for_each(|(wt, &w)| *wt = wt.scalar_mul(w));
++    let scale = zn_minus_one * F::Extension::from(F::inverse_2exp(lg_n));
++    let at = |shift: usize| -> Vec<F::Extension> {
++        columns
++            .par_iter()
++            .map(|c| {
++                let s = weights
++                    .iter()
++                    .enumerate()
++                    .fold(F::Extension::ZERO, |acc, (i, wt)| acc + wt.scalar_mul(c.values[(i + shift) & (n - 1)]));
++                scale * s
++            })
++            .collect()
++    };
++    let mut out = at(0);
++    out.extend(at(1));
++    out
+ }
+ 
+ /// Evaluate a set of columns at both `zeta` and `g * zeta`, where `g` is the primitive root of
+diff -ruN a/zk-pow/src/v2/api/proof.rs b/zk-pow/src/v2/api/proof.rs
+--- a/zk-pow/src/v2/api/proof.rs
++++ b/zk-pow/src/v2/api/proof.rs
+@@ -1,5 +1,8 @@
+ use crate::v2::ffi::plain_proof::OuterIndices;
+ 
++/// Serialized STARK challenge point: EXT_DEGREE Goldilocks elements, 8 bytes each (LE).
++pub const ZETA_BYTES: usize = 8 * crate::v2::circuit::pearl_circuit::EXT_DEGREE;
++
+ pub type Hash256 = [u8; 32];
+ 
+ /// The block header that is set by the verifier and for which the proof should apply.
+@@ -135,7 +138,7 @@
+ pub struct ZKProof {
+     pub pow_bits: [u8; 3],
+     pub rate_bits: [u8; 3],
+-    pub zeta: [u8; 16],
++    pub zeta: [u8; ZETA_BYTES],
+     pub plonky2_proof: Vec<u8>,
+ }
+ 
+diff -ruN a/zk-pow/src/v2/api/proof_utils.rs b/zk-pow/src/v2/api/proof_utils.rs
+--- a/zk-pow/src/v2/api/proof_utils.rs
++++ b/zk-pow/src/v2/api/proof_utils.rs
+@@ -1,6 +1,6 @@
+ use anyhow::{Result, bail, ensure};
+ use core::ops::Range;
+-use plonky2::field::extension::quadratic::QuadraticExtension;
++use plonky2::field::extension::FieldExtension;
+ use plonky2::field::types::{Field, Field64};
+ use plonky2::hash::hash_types::HashOut;
+ use plonky2::util::serialization::{Buffer, Read, Write};
+@@ -10,11 +10,11 @@
+ use crate::ensure_eq;
+ use crate::v2::api::proof::{
+     Hash256, IncompleteBlockHeader, MINING_CONFIG_RESERVED_SIZE, MMAType, MiningConfiguration, MoEConfig, MoEParams,
+-    PeriodicPattern, PrivateProofParams, PublicProofParams, SeedDerivation, ZKProof,
++    PeriodicPattern, PrivateProofParams, PublicProofParams, SeedDerivation, ZETA_BYTES, ZKProof,
+ };
+ use crate::v2::api::sanity_checks::public_params_sanity_check;
+ use crate::v2::circuit::chip::blake3::program::{AuxiliaryCvLocation, AuxiliaryMsgLocation, BlakeProgram};
+-use crate::v2::circuit::pearl_circuit::PearlCircuitParams;
++use crate::v2::circuit::pearl_circuit::{EXT_DEGREE, ExtField, PearlCircuitParams};
+ 
+ use pearl_blake3::blake3_digest;
+ 
+@@ -1032,7 +1032,7 @@
+         let proof = ZKProof {
+             pow_bits: [0; 3],
+             rate_bits: [0; 3],
+-            zeta: [0xFF; 16],
++            zeta: [0xFF; ZETA_BYTES],
+             plonky2_proof: vec![],
+         };
+ 
+@@ -1422,19 +1422,19 @@
+ }
+ 
+ impl ZKProof {
+-    /// Fixed-size preamble: pow_bits(3) | rate_bits(3) | preprocessed_digest(32)
+-    pub const PROOFDATA_PREAMBLE: usize = 22;
++    /// Fixed-size preamble: pow_bits(3) | rate_bits(3) | zeta(ZETA_BYTES)
++    pub const PROOFDATA_PREAMBLE: usize = 6 + ZETA_BYTES;
+ 
+     /// Create a new ZKProof from circuit params and raw proof outputs.
+-    /// `zeta` is the STARK challenge point serialized as 2 Goldilocks field elements (8 bytes each, LE).
+-    pub fn new(pow_bits: [u8; 3], rate_bits: [u8; 3], zeta: QuadraticExtension<GoldilocksField>, plonky2_proof: Vec<u8>) -> Self {
+-        let mut buf = Vec::with_capacity(16);
+-        buf.write_field_vec(&[zeta.0[0], zeta.0[1]])
++    /// `zeta` is the STARK challenge point serialized as EXT_DEGREE Goldilocks field elements (8 bytes each, LE).
++    pub fn new(pow_bits: [u8; 3], rate_bits: [u8; 3], zeta: ExtField, plonky2_proof: Vec<u8>) -> Self {
++        let mut buf = Vec::with_capacity(ZETA_BYTES);
++        buf.write_field_vec(&zeta.0)
+             .expect("field vec write cannot fail");
+         Self {
+             pow_bits,
+             rate_bits,
+-            zeta: buf.try_into().expect("zeta must be 16 bytes"),
++            zeta: buf.try_into().expect("zeta must be ZETA_BYTES bytes"),
+             plonky2_proof,
+         }
+     }
+@@ -1453,7 +1453,7 @@
+         self.pow_bits[stage] as usize
+     }
+     /// Deserialize proof_data bytes into a `ZKProof`.
+-    /// `proof_data` layout: `pow_bits(3) | rate_bits(3) | zeta(16) | plonky2_proof`
++    /// `proof_data` layout: `pow_bits(3) | rate_bits(3) | zeta(ZETA_BYTES) | plonky2_proof`
+     pub fn from_bytes(proof_data: &[u8]) -> Result<Self> {
+         ensure!(
+             proof_data.len() >= Self::PROOFDATA_PREAMBLE,
+@@ -1468,7 +1468,7 @@
+         })
+     }
+ 
+-    /// Serialize the proof preamble and body: `pow_bits(3) | rate_bits(3) | zeta(16) | plonky2_proof`.
++    /// Serialize the proof preamble and body: `pow_bits(3) | rate_bits(3) | zeta(ZETA_BYTES) | plonky2_proof`.
+     pub fn to_bytes(&self) -> Vec<u8> {
+         let mut buf = Vec::with_capacity(Self::PROOFDATA_PREAMBLE + self.plonky2_proof.len());
+         buf.extend_from_slice(&self.pow_bits);
+@@ -1481,7 +1481,7 @@
+     /// Deserialize both halves: `public_data(164) | proof_data`.
+     ///
+     /// `public_data` layout: `config(52) | hash_a(32) | hash_b(32) | hash_jackpot(32) | m(4) | n(4) | t_rows(4) | t_cols(4)`
+-    /// `proof_data` layout: `pow_bits(3) | rate_bits(3) | zeta(16) | plonky2_proof`
++    /// `proof_data` layout: `pow_bits(3) | rate_bits(3) | zeta(ZETA_BYTES) | plonky2_proof`
+     pub fn deserialize(
+         block_header: IncompleteBlockHeader,
+         seed_derivation: SeedDerivation,
+@@ -1498,12 +1498,14 @@
+         Ok((params.to_wire_bytes()?, self.to_bytes()))
+     }
+ 
+-    /// Get the STARK challenge point zeta as a QuadraticExtension (2 field elements, 8 bytes each, little-endian).
+-    pub fn zeta(&self) -> Result<QuadraticExtension<GoldilocksField>> {
++    /// Get the STARK challenge point zeta (EXT_DEGREE field elements, 8 bytes each, little-endian).
++    pub fn zeta(&self) -> Result<ExtField> {
+         let elements = Buffer::new(&self.zeta)
+-            .read_field_vec(2)
++            .read_field_vec(EXT_DEGREE)
+             .map_err(|e| anyhow::anyhow!("{}", e))?;
+-        Ok(QuadraticExtension([elements[0], elements[1]]))
++        let arr: [GoldilocksField; EXT_DEGREE] =
++            elements.try_into().map_err(|_| anyhow::anyhow!("zeta must have EXT_DEGREE elements"))?;
++        Ok(ExtField::from_basefield_array(arr))
+     }
+ }
+ 
+diff -ruN a/zk-pow/src/v2/api/prove.rs b/zk-pow/src/v2/api/prove.rs
+--- a/zk-pow/src/v2/api/prove.rs
++++ b/zk-pow/src/v2/api/prove.rs
+@@ -5,7 +5,7 @@
+ use crate::v2::api::proof::{PrivateProofParams, ZKProof};
+ use crate::v2::api::proof_utils::u32_field_array_to_hash;
+ use crate::v2::circuit::circuit_utils::CircuitCache;
+-use crate::v2::circuit::pearl_circuit::{PearlCircuitParams, PearlRecursion, RecursionCircuit};
++use crate::v2::circuit::pearl_circuit::{EXT_DEGREE, PearlCircuitParams, PearlRecursion, RecursionCircuit};
+ use crate::v2::circuit::pearl_layout::pearl_public;
+ use crate::v2::circuit::pearl_stark::PearlStark;
+ use crate::v2::ffi::plain_proof::PlainProof;
+@@ -45,7 +45,7 @@
+     private_params: PrivateProofParams,
+     cache: &mut CircuitCache,
+ ) -> Result<ZKProof> {
+-    let stark = PearlStark::<GoldilocksField, 2>::new_with_params(public_params);
++    let stark = PearlStark::<GoldilocksField, EXT_DEGREE>::new_with_params(public_params);
+     let compiled_params = &stark.config.as_ref().unwrap().compiled_public_params;
+ 
+     let circuit_params = PearlCircuitParams::prover_defaults(compiled_params.degree_bits());
+diff -ruN a/zk-pow/src/v2/api/verify.rs b/zk-pow/src/v2/api/verify.rs
+--- a/zk-pow/src/v2/api/verify.rs
++++ b/zk-pow/src/v2/api/verify.rs
+@@ -11,7 +11,7 @@
+     circuit::{
+         chip::compute_jackpot,
+         circuit_utils::CircuitCache,
+-        pearl_circuit::{PearlCircuitParams, PearlRecursion, PearlVerifierPIs, RecursionCircuit},
++        pearl_circuit::{EXT_DEGREE, PearlCircuitParams, PearlRecursion, PearlVerifierPIs, RecursionCircuit},
+         pearl_noise::compute_noise,
+         pearl_stark::PearlStark,
+     },
+@@ -75,7 +75,7 @@
+     let (_, commitment_hash) = compiled_params.commitment_hash;
+     let zeta = proof.zeta()?;
+     ensure!(
+-        !FieldExtension::<2>::is_in_basefield(&zeta),
++        !FieldExtension::<EXT_DEGREE>::is_in_basefield(&zeta),
+         "zeta must lie strictly in the extension field (b component is zero)"
+     );
+     Ok(PearlVerifierPIs {
+@@ -90,7 +90,7 @@
+         hash_jackpot: hash_to_u32_field_array(&public_params.hash_jackpot()),
+         public_data_commitment: public_params.public_data_commitment(circuit_params)?,
+         zeta: proof.zeta()?,
+-        preprocessed_columns: PearlStark::<GoldilocksField, 2>::preprocessed_columns(compiled_params)?,
++        preprocessed_columns: PearlStark::<GoldilocksField, EXT_DEGREE>::preprocessed_columns(compiled_params)?,
+     })
+ }
+ 
+diff -ruN a/zk-pow/src/v2/circuit/circuit_utils.rs b/zk-pow/src/v2/circuit/circuit_utils.rs
+--- a/zk-pow/src/v2/circuit/circuit_utils.rs
++++ b/zk-pow/src/v2/circuit/circuit_utils.rs
+@@ -15,7 +15,6 @@
+     fri::{FriConfig, reduction_strategies::FriReductionStrategy},
+     plonk::{
+         circuit_data::{CircuitConfig, CommonCircuitData, ProverCircuitData, VerifierCircuitData},
+-        config::{Blake3GoldilocksConfig, PoseidonGoldilocksConfig},
+         proof::ProofWithPublicInputsTarget,
+     },
+     util::serialization::{Buffer, DefaultGateSerializer, Read, Remaining},
+@@ -24,7 +23,9 @@
+ use starky::proof::StarkProofWithPublicInputsTarget;
+ 
+ use crate::ensure_eq;
+-use crate::v2::circuit::pearl_circuit::{PearlCircuitParams, SECURITY_BITS};
++use crate::v2::circuit::pearl_circuit::{
++    EXT_DEGREE, InnerConfig, NUM_CHALLENGES, OuterConfig, PearlCircuitParams, SECURITY_BITS,
++};
+ 
+ //==============================================================================
+ // Cache key and data structures
+@@ -43,7 +44,7 @@
+ /// Key for second circuit cache - based on first circuit's structure and second layer parameters
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct SecondCircuitKey {
+-    pub first_circuit: CommonCircuitData<GoldilocksField, 2>,
++    pub first_circuit: CommonCircuitData<GoldilocksField, EXT_DEGREE>,
+     pub pow_bits_2: usize,
+     pub rate_bits_2: usize,
+ }
+@@ -99,14 +100,14 @@
+ 
+ /// First circuit data stored in cache (prover-only)
+ pub struct FirstCircuitData {
+-    pub circuit: ProverCircuitData<GoldilocksField, PoseidonGoldilocksConfig, 2>,
+-    pub proof_0_target: StarkProofWithPublicInputsTarget<2>,
++    pub circuit: ProverCircuitData<GoldilocksField, InnerConfig, EXT_DEGREE>,
++    pub proof_0_target: StarkProofWithPublicInputsTarget<EXT_DEGREE>,
+ }
+ 
+ /// Second circuit data stored in cache (prover-only)
+ pub struct SecondCircuitData {
+-    pub circuit: ProverCircuitData<GoldilocksField, Blake3GoldilocksConfig, 2>,
+-    pub proof_1_target: ProofWithPublicInputsTarget<2>,
++    pub circuit: ProverCircuitData<GoldilocksField, OuterConfig, EXT_DEGREE>,
++    pub proof_1_target: ProofWithPublicInputsTarget<EXT_DEGREE>,
+ }
+ 
+ //==============================================================================
+@@ -119,15 +120,19 @@
+ }
+ 
+ /// Build a recursion circuit config with the given parameters
++/// Bombyx M3b: routed wires for recursion stages 1 and 2 (Pearl D=2 used 37 / 34).
++pub const ROUTED_WIRES: [usize; 2] = [80, 80];
++
+ pub fn build_recursion_config(rate_bits: usize, pow_bits: usize, stage: usize, is_zk: bool) -> CircuitConfig {
+     debug_assert!(rate_bits >= 3);
+     CircuitConfig {
+         num_wires: 135,
+-        num_routed_wires: if stage == 2 { 34 } else { 37 },
++        // Bombyx M3b: D=4 interpolation gates for arity-2^4 FRI need ≥ 73 routed wires.
++        num_routed_wires: ROUTED_WIRES[stage - 1],
+         num_constants: 2,
+         use_base_arithmetic_gate: true,
+         security_bits: SECURITY_BITS,
+-        num_challenges: 3,
++        num_challenges: NUM_CHALLENGES,
+         zero_knowledge: is_zk,
+         max_quotient_degree_factor: 8,
+         fri_config: FriConfig {
+@@ -148,7 +153,7 @@
+ /// Verifier data bundled with the constants_sigmas polynomial coefficients
+ /// needed for compact proof verification.
+ pub struct VerifierCircuitWithPolynomials {
+-    pub verifier_data: VerifierCircuitData<GoldilocksField, Blake3GoldilocksConfig, 2>,
++    pub verifier_data: VerifierCircuitData<GoldilocksField, OuterConfig, EXT_DEGREE>,
+     pub constants_sigmas_polynomials: Vec<PolynomialCoeffs<GoldilocksField>>,
+ }
+ 
+@@ -156,7 +161,7 @@
+ #[derive(Default)]
+ pub struct CircuitCache {
+     // Verifier-only data (lightweight)
+-    pub verifier_circuits_1: HashMap<FirstCircuitKey, VerifierCircuitData<GoldilocksField, PoseidonGoldilocksConfig, 2>>,
++    pub verifier_circuits_1: HashMap<FirstCircuitKey, VerifierCircuitData<GoldilocksField, InnerConfig, EXT_DEGREE>>,
+     pub verifier_circuits_2: HashMap<SecondCircuitKey, VerifierCircuitWithPolynomials>,
+ 
+     // Full prover data (includes everything needed for proving)
+@@ -182,7 +187,7 @@
+     }
+ 
+     pub(crate) fn make_second_circuit_key(
+-        first_circuit: CommonCircuitData<GoldilocksField, 2>,
++        first_circuit: CommonCircuitData<GoldilocksField, EXT_DEGREE>,
+         params: PearlCircuitParams,
+     ) -> SecondCircuitKey {
+         SecondCircuitKey {
+@@ -363,7 +368,7 @@
+ }
+ 
+ impl CosetLayout {
+-    fn new(common_data: &CommonCircuitData<GoldilocksField, 2>) -> Self {
++    fn new(common_data: &CommonCircuitData<GoldilocksField, EXT_DEGREE>) -> Self {
+         let num_routed_wires = common_data.config.num_routed_wires;
+         let degree = common_data.degree();
+         Self {
+@@ -378,7 +383,7 @@
+ /// Constants are stored as u64 evaluations; sigmas as tightly packed permutation indices.
+ fn serialize_polynomials(
+     polys: &[PolynomialCoeffs<GoldilocksField>],
+-    common_data: &CommonCircuitData<GoldilocksField, 2>,
++    common_data: &CommonCircuitData<GoldilocksField, EXT_DEGREE>,
+ ) -> Vec<u8> {
+     let num_constants = common_data.num_constants;
+     let num_routed_wires = common_data.config.num_routed_wires;
+@@ -420,7 +425,7 @@
+ /// Reconstructs field elements from indices and runs iFFT to get coefficients.
+ fn deserialize_polynomials(
+     data: &[u8],
+-    common_data: &CommonCircuitData<GoldilocksField, 2>,
++    common_data: &CommonCircuitData<GoldilocksField, EXT_DEGREE>,
+ ) -> Result<Vec<PolynomialCoeffs<GoldilocksField>>> {
+     let num_constants = common_data.num_constants;
+     let num_routed_wires = common_data.config.num_routed_wires;
+diff -ruN a/zk-pow/src/v2/circuit/compat_test.rs b/zk-pow/src/v2/circuit/compat_test.rs
+--- a/zk-pow/src/v2/circuit/compat_test.rs
++++ b/zk-pow/src/v2/circuit/compat_test.rs
+@@ -10,7 +10,7 @@
+     use crate::v2::api::proof::{PublicProofParams, ZKProof};
+     use crate::v2::api::seed::SeedDerivation;
+     use crate::v2::api::{prove, verify};
+-    use crate::v2::circuit::pearl_circuit::{PearlRecursion, RecursionCircuit};
++    use crate::v2::circuit::pearl_circuit::{EXT_DEGREE, PearlRecursion, RecursionCircuit};
+     use crate::v2::circuit::pearl_stark::PearlStark;
+     use crate::v2::ffi::plain_proof::PlainProof;
+     use crate::v2::mine::try_mine_one;
+@@ -180,7 +180,7 @@
+             hasher.update(cv);
+         }
+ 
+-        let stark = PearlStark::<GoldilocksField, 2>::new_with_params(&public_params);
++        let stark = PearlStark::<GoldilocksField, EXT_DEGREE>::new_with_params(&public_params);
+ 
+         // --- AIR constraints as symbolic strings ---
+         let constraints_str = air_constraints_string(&stark);
+@@ -197,7 +197,7 @@
+ 
+     /// Symbolically evaluate the Pearl AIR constraints, returning all constraint
+     /// polynomials as human-readable string expressions.
+-    fn air_constraints_string(pearl: &PearlStark<GoldilocksField, 2>) -> String {
++    fn air_constraints_string(pearl: &PearlStark<GoldilocksField, EXT_DEGREE>) -> String {
+         use crate::v2::circuit::pearl_air::eval_constraints;
+         use crate::v2::circuit::pearl_layout::{pearl_columns, pearl_public};
+         use starky::evaluation_frame::{StarkEvaluationFrame, StarkFrame};
+diff -ruN a/zk-pow/src/v2/circuit/pearl_circuit.rs b/zk-pow/src/v2/circuit/pearl_circuit.rs
+--- a/zk-pow/src/v2/circuit/pearl_circuit.rs
++++ b/zk-pow/src/v2/circuit/pearl_circuit.rs
+@@ -93,14 +93,14 @@
+ use itertools::{Itertools, iproduct};
+ use log::{debug, info};
+ use plonky2::{
+-    field::{extension::quadratic::QuadraticExtension, goldilocks_field::GoldilocksField, polynomial::PolynomialValues},
++    field::{extension::quartic::QuarticExtension, goldilocks_field::GoldilocksField, polynomial::PolynomialValues},
+     fri::{FriConfig, reduction_strategies::FriReductionStrategy},
+     hash::hash_types::{HashOut, MerkleCapTarget},
+     iop::witness::{PartialWitness, WitnessWrite},
+     plonk::{
+         circuit_builder::CircuitBuilder,
+         circuit_data::VerifierCircuitTarget,
+-        config::{Blake3GoldilocksConfig, PoseidonGoldilocksConfig},
++        config::{Blake3x32GoldilocksD4Config, PoseidonGoldilocksD4Config},
+         proof::CompactProofWithPublicInputs,
+     },
+     util::{serialization::Write, timing::TimingTree},
+@@ -122,16 +122,37 @@
+ // https://eprint.iacr.org/2025/2010
+ // https://eprint.iacr.org/2025/2046
+ // https://eccc.weizmann.ac.il/report/2025/169/
+-pub const SECURITY_BITS: usize = 120;
++//
++// Bombyx M3b fork: SECURITY_BITS is the *classical,
++// conjectured* FRI target per stage. Grover halves search-type terms in the QROM, so 200 gives
++// ≈ 100 quantum bits. plonky2/starky refuse configs whose extension field is smaller than this.
++pub const SECURITY_BITS: usize = 200;
+ 
+-// Allowed (rate_bits, pow_bits) combinations for each stage.
+-// Stage 0: STARK proof
+-pub const STAGE_0_PARAMS: &[(usize, usize)] = &[(1, 18), (2, 18)];
+-// Stage 1: First recursion circuit
+-pub const STAGE_1_PARAMS: &[(usize, usize)] = &[(3, 18)];
+-// Stage 2: Second recursion circuit (final proof, ZK enabled)
+-pub const STAGE_2_PARAMS: &[(usize, usize)] = &[(7, 22)];
++/// Bombyx M3b: every stage runs over the Goldilocks quartic extension (|F_ext| ≈ 2^256), so the
++/// single-shot extension-field challenges (DEEP point, FRI batching/folding) are not the ceiling.
++pub const EXT_DEGREE: usize = 4;
++pub type ExtField = QuarticExtension<GoldilocksField>;
++pub type InnerConfig = PoseidonGoldilocksD4Config;
++/// Final (native-verified) layer: full 32-byte Blake3 instead of Pearl's 27-byte truncation.
++pub type OuterConfig = Blake3x32GoldilocksD4Config;
++/// Repetitions of base-field (64-bit) challenges in the two Plonky2 recursion layers
++/// (permutation betas/gammas, constraint alphas). Each repetition contributes
++/// 64 − log2(routed_wires · rows) ≈ 42 bits (stage 1: 80 · 2^16); 5 → 208 classical bits.
++pub const NUM_CHALLENGES: usize = 5;
++/// Repetitions of the stage-0 STARK challenges. The LogUp lookups dominate: the widest lookup has
++/// 64 looking columns over ≤ 2^18 rows, ≈ 40 bits per repetition; 5 would give 99.9 quantum bits,
++/// 6 gives 119.9.
++pub const STARK_NUM_CHALLENGES: usize = 6;
+ 
++// Allowed (rate_bits, pow_bits) combinations for each stage; each gives pow + queries · rate ≥ 200.
++// Stage 0: STARK proof (90 queries). Rate 2 caps the STARK at 2^18 rows (degree + rate ≤ 20).
++pub const STAGE_0_PARAMS: &[(usize, usize)] = &[(2, 20)];
++// Stage 1: First recursion circuit (60 queries)
++pub const STAGE_1_PARAMS: &[(usize, usize)] = &[(3, 20)];
++// Stage 2: Second recursion circuit (final proof, ZK enabled; 35 queries). Rate 7 runs out of
++// memory in a 7.6 GiB VM at these query counts; 5 keeps the certificate at 190,056 bytes.
++pub const STAGE_2_PARAMS: &[(usize, usize)] = &[(5, 25)];
++
+ /// Key for caching circuits based on STARK parameters
+ #[derive(Hash, Eq, PartialEq, Clone, Debug, Copy)]
+ pub struct PearlCircuitParams {
+@@ -143,11 +164,10 @@
+ impl PearlCircuitParams {
+     /// The FRI parameters `prove_block` uses by default
+     pub fn prover_defaults(stark_degree_bits: usize) -> Self {
+-        let rate_bits = if stark_degree_bits >= 15 { [1, 3, 7] } else { [2, 3, 7] };
+         Self {
+             stark_degree_bits,
+-            pow_bits: [18, 18, 22],
+-            rate_bits,
++            pow_bits: [STAGE_0_PARAMS[0].1, STAGE_1_PARAMS[0].1, STAGE_2_PARAMS[0].1],
++            rate_bits: [STAGE_0_PARAMS[0].0, STAGE_1_PARAMS[0].0, STAGE_2_PARAMS[0].0],
+         }
+     }
+ 
+@@ -204,7 +224,7 @@
+     pub hash_jackpot: [GoldilocksField; 8],
+     pub public_data_commitment: HashOut<GoldilocksField>,
+     /// STARK challenge point zeta extracted from the proof.
+-    pub zeta: QuadraticExtension<GoldilocksField>,
++    pub zeta: ExtField,
+     /// Plaintext preprocessed columns in `StarkConfig::preprocessed_columns` order.
+     pub preprocessed_columns: Vec<Vec<GoldilocksField>>,
+ }
+@@ -248,10 +268,10 @@
+ 
+ // Type definitions for PearlRecursion
+ impl RecursionCircuit for PearlRecursion {
+-    const EXT_D: usize = 2;
++    const EXT_D: usize = EXT_DEGREE;
+     type F = GoldilocksField;
+-    type InnerC = PoseidonGoldilocksConfig;
+-    type OuterC = Blake3GoldilocksConfig;
++    type InnerC = InnerConfig;
++    type OuterC = OuterConfig;
+     /// (trace_rows, stark_public_inputs, hash_public_data)
+     type StarkTrace = (
+         Vec<[Self::F; pearl_columns::TOTAL]>,
+@@ -265,7 +285,7 @@
+     fn stark_config(params: Self::CircuitParams) -> StarkConfig {
+         StarkConfig {
+             security_bits: SECURITY_BITS,
+-            num_challenges: 3,
++            num_challenges: STARK_NUM_CHALLENGES,
+             fri_config: FriConfig {
+                 rate_bits: params.rate_bits[0],
+                 cap_height: 5,
+@@ -300,14 +320,14 @@
+ 
+         // Build and store first circuit if not in cache
+         if !first_in_cache {
+-            let mut builder_1 = CircuitBuilder::<GoldilocksField, 2>::new(recursion_config_1.clone());
++            let mut builder_1 = CircuitBuilder::<GoldilocksField, { Self::EXT_D }>::new(recursion_config_1.clone());
+ 
+             let mut proof_0_target =
+                 add_virtual_stark_proof_with_pis(&mut builder_1, &stark, &stark_config, params.stark_degree_bits, 0, 0);
+             ensure_eq!(proof_0_target.public_inputs.len(), pearl_public::TOTAL);
+ 
+-            // Layer-1 PI layout: pearl_public | hash_public_data (4) | zeta (2) |
+-            //                    evals_at_zeta (2*N) | evals_at_g_zeta (2*N)
++            // Layer-1 PI layout: pearl_public | hash_public_data (4) | zeta (EXT_DEGREE) |
++            //                    evals_at_zeta (EXT_DEGREE*N) | evals_at_g_zeta (EXT_DEGREE*N)
+             // pearl_public (JOB_KEY, COMMITMENT_HASH, HASH_A, HASH_B, HASH_ROUTING, HASH_JACKPOT) of stark must PIs given outside
+             for inner_pi in proof_0_target.public_inputs.iter_mut() {
+                 let outer_pi = builder_1.add_virtual_public_input();
+@@ -515,7 +535,7 @@
+ 
+         // Layer-1 PI Layout matches `compile_circuits` and `verify`.
+         let openings = &stark_proof.proof.openings;
+-        let prep_evals = |vals: &[QuadraticExtension<GoldilocksField>]| -> Vec<GoldilocksField> {
++        let prep_evals = |vals: &[ExtField]| -> Vec<GoldilocksField> {
+             stark_config.preprocessed_columns.iter().flat_map(|&i| vals[i].0).collect()
+         };
+         let proof_1_pi_values = stark_public_inputs
+@@ -642,7 +662,7 @@
+         let poly_cols = pis.preprocessed_columns.into_iter().map(PolynomialValues::new).collect_vec();
+         let poly_refs = poly_cols.iter().collect_vec();
+         let (evals_at_zeta, evals_at_g_zeta) =
+-            eval_columns_at_zeta_and_next::<GoldilocksField, 2>(&poly_refs, pis.zeta, circuit_params.stark_degree_bits);
++            eval_columns_at_zeta_and_next::<GoldilocksField, EXT_DEGREE>(&poly_refs, pis.zeta, circuit_params.stark_degree_bits);
+ 
+         // Layer-1 PI Layout matches `compile_circuits` and `prove`.
+         let hash_routing = match &pis.hash_routing {

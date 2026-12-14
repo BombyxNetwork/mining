@@ -1,0 +1,177 @@
+Bombyx X7: full-rank per-chunk noise for the Pearl zk-pow v2 fork (applies after 0001-0004).
+Base: Pearl commit c205b5e5737f4ba5a82b37464a9b46d1860519a9 (ISC, see /pearl/LICENSE).
+E_AR^T / E_BL: one +1 per row placed by a per-r-chunk Fisher-Yates permutation (was a +1/-1 pair);
+E_AL / E_BR uniform in [-64, 63] (was [-32, 31]). Native code only: circuit constraints unchanged;
+the compat_test starky fingerprint is re-pinned (it hashes a mined sample, which the noise changes).
+
+diff -ruN a/zk-pow/src/v2/circuit/compat_test.rs b/zk-pow/src/v2/circuit/compat_test.rs
+--- a/zk-pow/src/v2/circuit/compat_test.rs
++++ b/zk-pow/src/v2/circuit/compat_test.rs
+@@ -306,7 +306,9 @@
+     fn test_starky_fingerprint() {
+         assert_eq!(
+             starky_fingerprint(),
+-            "39f5f852674850c07159fec9be3c1f3899fe4c02679a13a3d4e848137eea4b25",
++            // Bombyx X7 (patch 0005): the noise changes which sample try_mine_one hits, hence the
++            // private params hashed here; AIR constraints and lookups are unchanged.
++            "7a39a7094bc969c0576c65106da34ad7627294b606a75215bd652af4627c712f",
+             "starky_fingerprint mismatch check"
+         );
+     }
+diff -ruN a/zk-pow/src/v2/circuit/pearl_noise.rs b/zk-pow/src/v2/circuit/pearl_noise.rs
+--- a/zk-pow/src/v2/circuit/pearl_noise.rs	2026-12-10 13:03:44
++++ b/zk-pow/src/v2/circuit/pearl_noise.rs	2026-12-10 13:04:44
+@@ -10,8 +10,12 @@
+     pub routing: Vec<Vec<u8>>,
+ }
+ 
++// Bombyx X7 (patch 0005): E_AR / E_BL carry a single +1 per row, placed by a per-chunk permutation
++// of [0, r), so every r-long chunk of the noise is a permuted copy of E_AL's columns (full rank r).
++// The uniform factors widen from [-32, 31] to [-64, 63] so the noise keeps the int7 range that the
++// circuit's NOISE_UNPACK [-64, 64] table checks; noised values stay in its [-128, 127] table.
+ const NOISE_RANGE: usize = 128;
+-const IDXS_PER_COL: usize = 2;
++const IDXS_PER_COL: usize = 1;
+ const UNIFORM_NOISE_RANGE: usize = NOISE_RANGE / IDXS_PER_COL;
+ const ZERO_POINT_TRANSLATION: i8 = (UNIFORM_NOISE_RANGE / 2) as i8;
+ const RANGE_MASK: u8 = (UNIFORM_NOISE_RANGE - 1) as u8;
+@@ -29,17 +33,10 @@
+ pub const SEED_LABEL_A: [u8; 32] = padded_seed_label(*b"A_tensor");
+ pub const SEED_LABEL_B: [u8; 32] = padded_seed_label(*b"B_tensor");
+ 
+-/// A*v with each row of A having exactly two non-zero entries:
+-/// +1 at A[i][0] and -1 at A[i][1].
+-/// Result[i] = v[A[i][0]] - v[A[i][1]]
+-fn matvec_sparse_perm(perm: &[[u32; 2]], vec: &[i8]) -> Vec<i8> {
+-    perm.iter()
+-        .map(|&[first_idx, second_idx]| {
+-            let pos_val = vec[first_idx as usize] as i32;
+-            let neg_val = vec[second_idx as usize] as i32;
+-            (pos_val - neg_val) as i8
+-        })
+-        .collect()
++/// A*v with each row of A having exactly one non-zero entry, +1 at A[i].
++/// Result[i] = v[A[i]]
++fn matvec_sparse_perm(perm: &[u32], vec: &[i8]) -> Vec<i8> {
++    perm.iter().map(|&idx| vec[idx as usize]).collect()
+ }
+ 
+ // Helper function to generate random hash for noise generation
+@@ -84,32 +81,41 @@
+     ((a as u64 * b as u64) >> 32) as u32
+ }
+ 
+-/// Generate sparse permutation matrix (A_R_transposed or B_L).
+-/// Returns k pairs of indices, where each pair [first_idx, second_idx] represents
+-/// a row with +1 at first_idx and -1 at second_idx.
+-pub fn generate_permutation_matrix(seed: &[u8; 32], key: &[u8; 32], k: usize, noise_rank: usize) -> Vec<[u32; 2]> {
++/// Generate the sparse factor E_A_R^T (or E_B_L) as k row indices: row l has a single +1 at res[l].
++///
++/// Bombyx X7: the k rows are split into chunks of `noise_rank` rows; chunk c is a permutation
++/// pi_c of [0, noise_rank), so res[c*r + p] = pi_c(p) (a trailing partial chunk takes the first
++/// entries of its permutation). pi_c is a Fisher-Yates shuffle of the identity: for
++/// i = r-1, ..., 1, j = mul_hi_u32(i + 1, x_t) with x_t the t-th little-endian u32 of the stream
++/// get_random_hash(t / 8, seed, key, 1), t = c*r + i, and perm[i] <-> perm[j].
++/// The stream addressing is the same as the pre-X7 pair generator (one u32 per (chunk, i) slot).
++pub fn generate_permutation_matrix(seed: &[u8; 32], key: &[u8; 32], k: usize, noise_rank: usize) -> Vec<u32> {
+     const BYTES_PER_LINE: usize = 4;
+     const LINES_PER_HASH: usize = BLAKE3_DIGEST_SIZE / BYTES_PER_LINE;
+ 
+-    let rank_mask = (noise_rank - 1) as u32;
+-    let mut res = vec![[0u32; 2]; k];
++    let r = noise_rank;
++    // compute_noise_for_indices asserts r % BLAKE3_DIGEST_SIZE == 0, so chunk c's words
++    // t in [c*r, (c+1)*r) are exactly hash blocks [c*r/8, (c+1)*r/8): hash each block once.
++    debug_assert_eq!(r % LINES_PER_HASH, 0, "noise_rank must be a multiple of {LINES_PER_HASH}");
+ 
+-    // Each hash covers one LINES_PER_HASH-sized chunk; par_chunks_mut truncates the last chunk naturally.
+-    res.par_chunks_mut(LINES_PER_HASH).enumerate().for_each(|(i, chunk)| {
+-        let random_hash = get_random_hash(i, seed, key, 1);
+-        for (j, slot) in chunk.iter_mut().enumerate() {
+-            let random_uint32 = u32::from_le_bytes([
+-                random_hash[j * 4],
+-                random_hash[j * 4 + 1],
+-                random_hash[j * 4 + 2],
+-                random_hash[j * 4 + 3],
+-            ]);
+-
+-            let first_idx = random_uint32 & rank_mask;
+-            let second_idx = first_idx ^ (1 + mul_hi_u32((noise_rank - 1) as u32, random_uint32));
+-
+-            *slot = [first_idx, second_idx];
++    let mut res = vec![0u32; k];
++    res.par_chunks_mut(r).enumerate().for_each(|(c, chunk)| {
++        let first_block = c * r / LINES_PER_HASH;
++        let words: Vec<u32> = (first_block..first_block + r / LINES_PER_HASH)
++            .flat_map(|b| {
++                let h = get_random_hash(b, seed, key, 1);
++                (0..LINES_PER_HASH).map(move |w| {
++                    let o = w * BYTES_PER_LINE;
++                    u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]])
++                })
++            })
++            .collect();
++        let mut perm: Vec<u32> = (0..r as u32).collect();
++        for i in (1..r).rev() {
++            let j = mul_hi_u32((i + 1) as u32, words[i]) as usize;
++            perm.swap(i, j);
+         }
++        chunk.copy_from_slice(&perm[..chunk.len()]);
+     });
+ 
+     res
+@@ -252,6 +258,54 @@
+             result3.b.len(),
+             result3.b[0].len()
+         );
++    }
++
++    /// Bombyx X7: every r-long chunk of E_AR^T / E_BL is a permutation of [0, r); a trailing
++    /// partial chunk is a prefix of one (distinct indices). Different chunks use different
++    /// permutations, and A/B labels give independent factors.
++    #[test]
++    fn x7_chunks_are_permutations() {
++        let key = [7u8; 32];
++        for (k, r) in [(1024usize, 64usize), (2048, 64), (4096, 128), (1024 + 32, 64), (2048 + 64, 128)] {
++            let p = generate_permutation_matrix(&SEED_LABEL_A, &key, k, r);
++            assert_eq!(p.len(), k);
++            let mut chunks = Vec::new();
++            for chunk in p.chunks(r) {
++                let mut seen = vec![false; r];
++                for &i in chunk {
++                    assert!((i as usize) < r, "index {i} out of [0, {r})");
++                    assert!(!seen[i as usize], "repeated index {i} in a chunk (k={k} r={r})");
++                    seen[i as usize] = true;
++                }
++                if chunk.len() == r {
++                    chunks.push(chunk.to_vec());
++                }
++            }
++            assert!(chunks.windows(2).any(|w| w[0] != w[1]), "all chunks identical (k={k} r={r})");
++            assert_ne!(p, generate_permutation_matrix(&SEED_LABEL_B, &key, k, r), "A and B factors coincide");
++        }
++    }
++
++    /// Bombyx X7: noise rows are column-permuted copies of E_AL / E_BR, so each value is in
++    /// [-64, 63] (inside the circuit's [-64, 64] NOISE_UNPACK table) and both ends occur.
++    #[test]
++    fn x7_noise_range() {
++        let rows: Vec<usize> = (0..16).collect();
++        let n = compute_noise_for_indices(1024, 64, ([1u8; 32], [2u8; 32]), &rows, &rows);
++        let all: Vec<i8> = n.a.iter().chain(n.b.iter()).flatten().copied().collect();
++        assert!(all.iter().all(|&v| (-64..=63).contains(&v)));
++        assert!(all.contains(&-64) && all.contains(&63), "range ends never sampled");
++        // Each chunk of a noise row is a permutation of that row's E_AL entries.
++        let e_al = generate_uniform_random_matrix(&SEED_LABEL_A, &[2u8; 32], &rows, 64);
++        for (row, e) in n.a.iter().zip(&e_al) {
++            let mut want = e.clone();
++            want.sort();
++            for chunk in row.chunks(64) {
++                let mut got = chunk.to_vec();
++                got.sort();
++                assert_eq!(got, want);
++            }
++        }
+     }
+ 
+     #[test]

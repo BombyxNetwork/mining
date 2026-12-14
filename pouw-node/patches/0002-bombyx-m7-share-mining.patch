@@ -1,0 +1,74 @@
+Bombyx M7: pool share mining (miner side only).
+Base: Pearl commit c205b5e5737f4ba5a82b37464a9b46d1860519a9 (ISC, see /pearl/LICENSE), after 0001.
+Apply in /pearl with `patch -p1`.
+
+ * v2::mine: try_mine_one_bound / mine_bound compare the jackpot against a pool share target
+   (bound_nbits) instead of header.nbits. The header and job key are unchanged, so shares stay bound
+   to the block. try_mine_one keeps its signature and behaviour (bound = None).
+ * No circuit, verifier or cache change: verifiers already accept nbits_override.
+
+--- a/zk-pow/src/v2/mine.rs
++++ b/zk-pow/src/v2/mine.rs
+@@ -27,6 +27,25 @@
+     wrong_jackpot_hash: bool,
+     seed_derivation: SeedDerivation,
+ ) -> Result<Option<PlainProof>> {
++    try_mine_one_bound(rng, m, n, k, header, config, signal_range, wrong_jackpot_hash, seed_derivation, None)
++}
++
++/// Bombyx: same as [`try_mine_one`], but the jackpot is compared against `bound_nbits` (a pool share
++/// target) instead of `header.nbits`. The header (and hence the job key) is unchanged, so the result
++/// stays bound to the block; verifiers pass the same value as `nbits_override`.
++#[allow(clippy::too_many_arguments)]
++pub fn try_mine_one_bound<R: Rng>(
++    rng: &mut R,
++    m: usize,
++    n: usize,
++    k: usize,
++    header: IncompleteBlockHeader,
++    config: MiningConfiguration,
++    signal_range: Option<(i8, i8)>,
++    wrong_jackpot_hash: bool,
++    seed_derivation: SeedDerivation,
++    bound_nbits: Option<u32>,
++) -> Result<Option<PlainProof>> {
+     let rank = config.rank as usize;
+     let (signal_min, signal_max) = signal_range.unwrap_or((SIGNAL_MIN, SIGNAL_MAX));
+ 
+@@ -106,7 +125,7 @@
+                 jackpot[tid] = jackpot[tid].rotate_left(LROT_PER_TILE) ^ xored_tile;
+             }
+             let jackpot_hash = compute_jackpot_hash(&jackpot, a_noise_seed);
+-            let jackpot_bound = extract_difficulty_bound(header.nbits, &config);
++            let jackpot_bound = extract_difficulty_bound(bound_nbits.unwrap_or(header.nbits), &config);
+             if (U256::from_little_endian(&jackpot_hash) <= jackpot_bound) != wrong_jackpot_hash {
+                 let a_proof = build_matrix_proof(&a_matrix, &job_key, &a_rows, k);
+                 let b_proof = build_matrix_proof(&b_transposed, &job_key, &b_cols, k);
+@@ -347,6 +366,27 @@
+     }
+ }
+ 
++/// Bombyx: dense mining loop against `bound_nbits` (see [`try_mine_one_bound`]).
++pub fn mine_bound(
++    m: usize,
++    n: usize,
++    k: usize,
++    header: IncompleteBlockHeader,
++    config: MiningConfiguration,
++    bound_nbits: u32,
++    seed_derivation: SeedDerivation,
++) -> Result<PlainProof> {
++    anyhow::ensure!(config.moe.is_none(), "mine_bound supports dense configurations only");
++    let mut rng = rand::rng();
++    loop {
++        if let Some(proof) =
++            try_mine_one_bound(&mut rng, m, n, k, header, config, None, false, seed_derivation, Some(bound_nbits))?
++        {
++            return Ok(proof);
++        }
++    }
++}
++
+ #[allow(clippy::too_many_arguments)]
+ pub fn mine_moe(
+     m: usize,

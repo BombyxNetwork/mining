@@ -1,0 +1,50 @@
+[package]
+name = "bombyx-pouw-node"
+description = "zk-pow v2 verification backend and devnet CPU miner (Docker only)"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+members = ["py"]
+
+[[bin]]
+name = "bombyxd-pouw"
+path = "src/bin/bombyxd-pouw.rs"
+
+[[bin]]
+name = "bombyx-prover-pouw"
+path = "src/bin/bombyx-prover-pouw.rs"
+
+[[bin]]
+name = "bombyx-pool-pouw"
+path = "src/bin/bombyx-pool-pouw.rs"
+
+[dependencies]
+bombyx-primitives = { path = "../crates/bombyx-primitives" }
+bombyx-consensus = { path = "../crates/bombyx-consensus" }
+bombyx-pouw = { path = "../crates/bombyx-pouw" }
+bombyxd = { path = "../crates/bombyxd", default-features = false }
+bombyx-prover = { path = "../crates/bombyx-prover", default-features = false }
+bombyx-pool = { path = "../crates/bombyx-pool", default-features = false }
+zk-pow = { path = "/pearl/zk-pow", features = ["embedded_cache"] }
+anyhow = "1"
+pearl-blake3 = { path = "/pearl/pearl-blake3" }
+primitive-types = "0.12.1"
+rayon = "1"
+
+[dev-dependencies]
+bombyx-chain = { path = "../crates/bombyx-chain" }
+bombyx-crypto = { path = "../crates/bombyx-crypto" }
+bombyx-tx = { path = "../crates/bombyx-tx" }
+
+[profile.release]
+panic = "unwind"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+float_arithmetic = "deny"
+unwrap_used = "warn"

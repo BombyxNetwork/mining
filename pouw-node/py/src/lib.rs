@@ -1,0 +1,336 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bombyx_consensus::Header;
+use bombyx_pouw_node::mining::{self, PlainProof, mine_gemm, plain_gemm};
+use bombyx_pouw_node::plain::seal_plain;
+use bombyx_pouw_node::{PouwProver, job_for};
+use bombyx_primitives::{Hash48, Target};
+use bombyx_prover::{Cli, RpcArgs, Template, Work, connect};
+use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+
+pub const MAX_SHARES_PER_GEMM: usize = 4;
+const QUEUE: usize = 16;
+
+#[derive(Default, Clone)]
+struct Stats {
+    gemms: u64,
+    mined_gemms: u64,
+    tiles: u64,
+    hits: u64,
+    queued: u64,
+    dropped: u64,
+    proved: u64,
+    prove_errors: u64,
+    accepted: u64,
+    rejected: u64,
+    fetch_errors: u64,
+    prove_secs_total: f64,
+    mine_secs_total: f64,
+    last_error: String,
+}
+
+struct Job {
+    template: Template,
+    bound: Target,
+    fetched: Instant,
+}
+
+struct HitWork {
+    template: Template,
+    plain: PlainProof,
+}
+
+struct Inner {
+    work: Box<dyn Work>,
+    solo: bool,
+    plain: bool,
+    refresh: Duration,
+    job: Mutex<Option<Job>>,
+    submitted: Mutex<HashSet<Hash48>>,
+    stats: Mutex<Stats>,
+    busy: Mutex<u64>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl Inner {
+    fn current(&self) -> Option<(Template, Target)> {
+        let mut job = lock(&self.job);
+        if job.as_ref().is_none_or(|j| j.fetched.elapsed() >= self.refresh || self.work.stale(&j.template)) {
+            match self.work.fetch() {
+                Ok((template, bound)) => *job = Some(Job { template, bound, fetched: Instant::now() }),
+                Err(e) => {
+                    let mut s = lock(&self.stats);
+                    s.fetch_errors += 1;
+                    s.last_error = format!("fetch: {e}");
+                }
+            }
+        }
+        job.as_ref().map(|j| (j.template.clone(), j.bound))
+    }
+
+    fn invalidate(&self) {
+        *lock(&self.job) = None;
+    }
+
+    fn gemm(&self, tx: &SyncSender<HitWork>, a: &[i8], bt: &[i8], m: usize, n: usize, k: usize) -> Result<Vec<i32>, String> {
+        lock(&self.stats).gemms += 1;
+        if !mining::minable(m, n, k) {
+            return plain_gemm(a, bt, m, n, k).map_err(|e| format!("{e:#}"));
+        }
+        let Some((template, bound)) = self.current().filter(|(t, _)| t.header.timestamp <= now() + 2) else {
+            return plain_gemm(a, bt, m, n, k).map_err(|e| format!("{e:#}"));
+        };
+        let job = job_for(&template.header, bound).map_err(|e| format!("{e:#}"))?;
+        let want = if !self.solo {
+            MAX_SHARES_PER_GEMM
+        } else if lock(&self.submitted).contains(&template.header.parent) {
+            0
+        } else {
+            1
+        };
+        let t = Instant::now();
+        let out = mine_gemm(&job, a, bt, m, n, k, want).map_err(|e| format!("{e:#}"))?;
+        let mine_secs = t.elapsed().as_secs_f64();
+        let dup = self.solo && !out.hits.is_empty() && !lock(&self.submitted).insert(template.header.parent);
+        let send: Vec<PlainProof> = if dup { Vec::new() } else { out.hits };
+        let hits = out.tiles.iter().filter(|t| t.hit).count() as u64;
+        {
+            let mut s = lock(&self.stats);
+            s.mined_gemms += 1;
+            s.tiles += out.tiles.len() as u64;
+            s.hits += hits;
+            s.mine_secs_total += mine_secs;
+        }
+        for plain in send {
+            *lock(&self.busy) += 1;
+            match tx.try_send(HitWork { template: template.clone(), plain }) {
+                Ok(()) => lock(&self.stats).queued += 1,
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                    *lock(&self.busy) -= 1;
+                    lock(&self.stats).dropped += 1;
+                }
+            }
+        }
+        Ok(out.c)
+    }
+
+    fn prove_loop(self: Arc<Self>, rx: Receiver<HitWork>) {
+        let prover = PouwProver::new();
+        while let Ok(HitWork { template, plain }) = rx.recv() {
+            let mut h: Header = template.header;
+            let t = Instant::now();
+            let r = if self.plain { seal_plain(&mut h, &plain) } else { prover.prove_plain(&mut h, &plain) };
+            let secs = t.elapsed().as_secs_f64();
+            match r {
+                Err(e) => {
+                    let mut s = lock(&self.stats);
+                    s.prove_errors += 1;
+                    s.last_error = format!("prove: {e:#}");
+                }
+                Ok(cert) => {
+                    {
+                        let mut s = lock(&self.stats);
+                        s.proved += 1;
+                        s.prove_secs_total += secs;
+                    }
+                    match self.work.submit(&template, &h, &cert, secs) {
+                        Ok(counted) => {
+                            let mut s = lock(&self.stats);
+                            if counted {
+                                s.accepted += 1;
+                            } else {
+                                s.rejected += 1;
+                            }
+                        }
+                        Err(e) => {
+                            let mut s = lock(&self.stats);
+                            s.rejected += 1;
+                            s.last_error = format!("submit: {e}");
+                        }
+                    }
+                    if self.solo {
+                        self.invalidate();
+                    }
+                }
+            }
+            *lock(&self.busy) -= 1;
+        }
+    }
+}
+
+fn int8_buffer(py: Python<'_>, obj: &Bound<'_, PyAny>, len: usize, what: &str) -> PyResult<Vec<i8>> {
+    let buf = PyBuffer::<i8>::get(obj).map_err(|e| PyValueError::new_err(format!("{what}: expected an int8 buffer ({e})")))?;
+    if buf.item_count() != len {
+        return Err(PyValueError::new_err(format!("{what}: expected {len} elements, got {}", buf.item_count())));
+    }
+    buf.to_vec(py)
+}
+
+fn i32_bytes<'py>(py: Python<'py>, c: &[i32]) -> Bound<'py, PyBytes> {
+    let mut b = Vec::with_capacity(c.len() * 4);
+    for v in c {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    PyBytes::new(py, &b)
+}
+
+#[pyclass]
+struct Miner {
+    inner: Arc<Inner>,
+    tx: SyncSender<HitWork>,
+}
+
+#[pymethods]
+impl Miner {
+    #[new]
+    #[pyo3(signature = (rpc=None, payee=None, pool=None, pool_id=None, key=None, refresh_ms=500, rpc_cookie=None, rpc_user=None, rpc_password_file=None, worker=None, plain_shares=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        rpc: Option<String>,
+        payee: Option<String>,
+        pool: Option<String>,
+        pool_id: Option<String>,
+        key: Option<String>,
+        refresh_ms: u64,
+        rpc_cookie: Option<String>,
+        rpc_user: Option<String>,
+        rpc_password_file: Option<String>,
+        worker: Option<String>,
+        plain_shares: bool,
+    ) -> PyResult<Self> {
+        let cli = Cli {
+            rpc: RpcArgs {
+                rpc: rpc.map(|r| r.parse()).transpose().map_err(|e| PyValueError::new_err(format!("rpc: {e}")))?,
+                rpc_cookie: rpc_cookie.map(PathBuf::from),
+                rpc_user,
+                rpc_password_file: rpc_password_file.map(PathBuf::from),
+            },
+            payee,
+            pool: pool.map(|p| p.parse()).transpose().map_err(|e: String| PyValueError::new_err(e))?,
+            pool_id,
+            key: key.map(PathBuf::from),
+            worker: worker.unwrap_or_default(),
+            plain_shares,
+            blocks: None,
+            interval_ms: 0,
+            yield_to: None,
+        };
+        let solo = cli.rpc.rpc.is_some();
+        if plain_shares && cli.pool.is_none() {
+            return Err(PyValueError::new_err("plain_shares requires pool mode"));
+        }
+        let work = connect(&cli).map_err(PyRuntimeError::new_err)?;
+        let inner = Arc::new(Inner {
+            work,
+            solo,
+            plain: plain_shares,
+            refresh: Duration::from_millis(refresh_ms),
+            job: Mutex::new(None),
+            submitted: Mutex::new(HashSet::new()),
+            stats: Mutex::new(Stats::default()),
+            busy: Mutex::new(0),
+        });
+        let (tx, rx) = sync_channel(QUEUE);
+        let worker = Arc::clone(&inner);
+        thread::Builder::new()
+            .name("bombyx-prove".into())
+            .spawn(move || worker.prove_loop(rx))
+            .map_err(|e| PyRuntimeError::new_err(format!("spawn prover: {e}")))?;
+        Ok(Self { inner, tx })
+    }
+
+    fn gemm<'py>(
+        &self,
+        py: Python<'py>,
+        a: &Bound<'py, PyAny>,
+        bt: &Bound<'py, PyAny>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let a = int8_buffer(py, a, m * k, "a")?;
+        let bt = int8_buffer(py, bt, n * k, "bt")?;
+        let (inner, tx) = (Arc::clone(&self.inner), self.tx.clone());
+        let c = py.allow_threads(move || inner.gemm(&tx, &a, &bt, m, n, k)).map_err(PyValueError::new_err)?;
+        Ok(i32_bytes(py, &c))
+    }
+
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let s = lock(&self.inner.stats).clone();
+        let d = PyDict::new(py);
+        for (k, v) in [
+            ("gemms", s.gemms),
+            ("mined_gemms", s.mined_gemms),
+            ("tiles", s.tiles),
+            ("hits", s.hits),
+            ("queued", s.queued),
+            ("dropped", s.dropped),
+            ("proved", s.proved),
+            ("prove_errors", s.prove_errors),
+            ("accepted", s.accepted),
+            ("rejected", s.rejected),
+            ("fetch_errors", s.fetch_errors),
+        ] {
+            d.set_item(k, v)?;
+        }
+        d.set_item("prove_secs_total", s.prove_secs_total)?;
+        d.set_item("mine_secs_total", s.mine_secs_total)?;
+        d.set_item("last_error", s.last_error)?;
+        d.set_item("plain_shares", self.inner.plain)?;
+        Ok(d)
+    }
+
+    fn wait_idle(&self, py: Python<'_>, timeout_s: f64) -> bool {
+        let inner = Arc::clone(&self.inner);
+        py.allow_threads(move || {
+            let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.0));
+            loop {
+                if *lock(&inner.busy) == 0 {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        })
+    }
+}
+
+#[pyfunction]
+fn plain<'py>(py: Python<'py>, a: &Bound<'py, PyAny>, bt: &Bound<'py, PyAny>, m: usize, n: usize, k: usize) -> PyResult<Bound<'py, PyBytes>> {
+    let a = int8_buffer(py, a, m * k, "a")?;
+    let bt = int8_buffer(py, bt, n * k, "bt")?;
+    let c = py.allow_threads(move || plain_gemm(&a, &bt, m, n, k)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+    Ok(i32_bytes(py, &c))
+}
+
+#[pyfunction]
+fn minable(m: usize, n: usize, k: usize) -> bool {
+    mining::minable(m, n, k)
+}
+
+#[pymodule]
+fn bombyx_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Miner>()?;
+    m.add_function(wrap_pyfunction!(plain, m)?)?;
+    m.add_function(wrap_pyfunction!(minable, m)?)?;
+    m.add("INT7_MIN", mining::INT7_MIN)?;
+    m.add("INT7_MAX", mining::INT7_MAX)?;
+    Ok(())
+}

@@ -1,0 +1,167 @@
+Bombyx M13: inference mining hooks (miner side only).
+Base: Pearl commit c205b5e5737f4ba5a82b37464a9b46d1860519a9 (ISC, see /pearl/LICENSE), after 0001 and 0002.
+Apply in /pearl with `patch -p1`.
+
+ * v2::mine: make build_matrix_proof, compute_job_key, compute_commitment_hash_with_offsets
+   (+ MoECaseOutputs) and threads_partition public, so an inference miner can commit real
+   matrices and open hit tiles with Pearl's own code.
+ * v2::mine: new reference_tile_jackpots + TileJackpot: the tile loop of try_mine_one_bound, copied
+   verbatim, run on caller-supplied A (m x k) and B^T (n x k) and reporting every tile. Test oracle
+   for optimised miners. Existing functions are unchanged.
+ * v2::circuit::pearl_noise: SEED_LABEL_A / SEED_LABEL_B public, so the miner can regenerate the
+   low-rank noise factors (E_AL, E_AR, E_BL, E_BR) for exact integer denoising.
+ * No circuit, verifier or cache change.
+
+--- a/zk-pow/src/v2/circuit/pearl_noise.rs
++++ b/zk-pow/src/v2/circuit/pearl_noise.rs
+@@ -26,8 +26,8 @@ const fn padded_seed_label(label: [u8; 8]) -> [u8; 32] {
+     result
+ }
+ 
+-const SEED_LABEL_A: [u8; 32] = padded_seed_label(*b"A_tensor");
+-const SEED_LABEL_B: [u8; 32] = padded_seed_label(*b"B_tensor");
++pub const SEED_LABEL_A: [u8; 32] = padded_seed_label(*b"A_tensor");
++pub const SEED_LABEL_B: [u8; 32] = padded_seed_label(*b"B_tensor");
+ 
+ /// A*v with each row of A having exactly two non-zero entries:
+ /// +1 at A[i][0] and -1 at A[i][1].
+--- a/zk-pow/src/v2/mine.rs
++++ b/zk-pow/src/v2/mine.rs
+@@ -146,6 +146,97 @@ pub fn try_mine_one_bound<R: Rng>(
+     Ok(None)
+ }
+ 
++/// Bombyx: one lottery tile of a dense GEMM (see [`reference_tile_jackpots`]).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct TileJackpot {
++    pub a_rows: Vec<usize>,
++    pub b_cols: Vec<usize>,
++    pub jackpot: [u32; JACKPOT_SIZE],
++    pub jackpot_hash: [u8; 32],
++    pub hit: bool,
++}
++
++/// Bombyx: reference oracle for inference mining. Runs the tile loop of [`try_mine_one_bound`]
++/// verbatim on caller-supplied matrices (A: m×k activations, Bᵀ: n×k weights, int7 values)
++/// instead of random ones, and reports every tile instead of stopping at the first hit.
++/// Optimised miners (CPU or GPU) must reproduce this list exactly.
++pub fn reference_tile_jackpots(
++    a_matrix: &[Vec<i8>],
++    b_transposed: &[Vec<i8>],
++    header: IncompleteBlockHeader,
++    config: MiningConfiguration,
++    seed_derivation: SeedDerivation,
++    bound_nbits: Option<u32>,
++) -> Vec<TileJackpot> {
++    let m = a_matrix.len();
++    let n = b_transposed.len();
++    let k = config.common_dim as usize;
++    let rank = config.rank as usize;
++    let b_matrix: Vec<Vec<i8>> = (0..k).map(|j| (0..n).map(|i| b_transposed[i][j]).collect()).collect();
++
++    let job_key = compute_job_key(&header, &config);
++    let a_row_major = pearl_blake3::pad_to_chunk_boundary(&flatten_matrix(a_matrix));
++    let b_col_major = pearl_blake3::pad_to_chunk_boundary(&flatten_matrix(b_transposed));
++    let (b_noise_seed, a_noise_seed, _) = compute_commitment_hash_with_offsets(
++        &job_key,
++        &a_row_major,
++        &b_col_major,
++        None,
++        seed_derivation,
++        m as u32,
++        n as u32,
++    );
++    let a_all_rows: Vec<usize> = (0..m).collect();
++    let b_all_cols: Vec<usize> = (0..n).collect();
++    let noise = compute_noise_for_indices(k, rank, (b_noise_seed, a_noise_seed), &a_all_rows, &b_all_cols);
++    let a_noised: Vec<Vec<i32>> = a_matrix
++        .iter()
++        .zip(&noise.a)
++        .map(|(a_row, n_row)| a_row.iter().zip(n_row).map(|(&a, &n)| a as i32 + n as i32).collect())
++        .collect();
++    let b_noised: Vec<Vec<i32>> = b_matrix
++        .iter()
++        .enumerate()
++        .map(|(row_idx, b_row)| {
++            b_row
++                .iter()
++                .enumerate()
++                .map(|(col_idx, &b)| b as i32 + noise.b[col_idx][row_idx] as i32)
++                .collect()
++        })
++        .collect();
++    let b_noised_t: Vec<Vec<i32>> = (0..n).map(|i| (0..k).map(|j| b_noised[j][i]).collect()).collect();
++    let jackpot_bound = extract_difficulty_bound(bound_nbits.unwrap_or(header.nbits), &config);
++
++    let mut out = Vec::new();
++    for a_rows in threads_partition(&config.rows_pattern, m) {
++        for b_cols in threads_partition(&config.cols_pattern, n) {
++            let tile_h = a_rows.len();
++            let tile_w = b_cols.len();
++            let mut jackpot_tile: Vec<Vec<i32>> = vec![vec![0; tile_w]; tile_h];
++            let mut jackpot: [u32; 16] = [0; 16];
++
++            for ll in (rank..=k).step_by(rank) {
++                for (u, &a_idx) in a_rows.iter().enumerate() {
++                    for (v, &b_idx) in b_cols.iter().enumerate() {
++                        for l in ll - rank..ll {
++                            jackpot_tile[u][v] += a_noised[a_idx][l] * b_noised_t[b_idx][l];
++                        }
++                    }
++                }
++
++                let xored_tile = jackpot_tile.iter().flatten().fold(0u32, |a, &x| a ^ x as u32);
++                let tid = (ll / rank - 1) % JACKPOT_SIZE;
++                jackpot[tid] = jackpot[tid].rotate_left(LROT_PER_TILE) ^ xored_tile;
++            }
++            let jackpot_hash = compute_jackpot_hash(&jackpot, a_noise_seed);
++            let hit = U256::from_little_endian(&jackpot_hash) <= jackpot_bound;
++            out.push(TileJackpot { a_rows: a_rows.clone(), b_cols, jackpot, jackpot_hash, hit });
++        }
++    }
++    out
++}
++
+ #[allow(clippy::too_many_arguments)]
+ pub fn try_mine_one_moe<R: Rng>(
+     rng: &mut R,
+@@ -419,7 +510,7 @@ pub fn mine_moe(
+ }
+ 
+ /// Build a MatrixMerkleProof for the given matrix and row indices using pearl_blake3.
+-fn build_matrix_proof(matrix: &[Vec<i8>], job_key: &[u8; 32], row_indices: &[usize], num_cols: usize) -> MatrixMerkleProof {
++pub fn build_matrix_proof(matrix: &[Vec<i8>], job_key: &[u8; 32], row_indices: &[usize], num_cols: usize) -> MatrixMerkleProof {
+     let padded = pearl_blake3::pad_to_chunk_boundary(&flatten_matrix(matrix));
+     let tree = pearl_blake3::MerkleTree::new(&padded, *job_key);
+     let leaf_indices =
+@@ -474,18 +565,18 @@ fn build_routing_proof(
+     MatrixMerkleProof { proof, row_indices }
+ }
+ 
+-fn compute_job_key(header: &IncompleteBlockHeader, config: &MiningConfiguration) -> [u8; 32] {
++pub fn compute_job_key(header: &IncompleteBlockHeader, config: &MiningConfiguration) -> [u8; 32] {
+     let mut data = Vec::with_capacity(128);
+     data.extend_from_slice(&header.to_bytes());
+     data.extend_from_slice(&config.to_bytes());
+     blake3_digest(&data, None)
+ }
+ 
+-type MoECaseOutputs = ([u8; 32], [u8; 32], Vec<u32>);
++pub type MoECaseOutputs = ([u8; 32], [u8; 32], Vec<u32>);
+ /// Miner-side noise-seed derivation; must match `PublicProofParams::commitment_hash`
+ /// (MoE: A is salted before the routing fold, `n` is the per-expert dimension).
+ #[allow(clippy::too_many_arguments)]
+-fn compute_commitment_hash_with_offsets(
++pub fn compute_commitment_hash_with_offsets(
+     job_key: &[u8; 32],
+     a_row_major: &[u8],
+     b_col_major: &[u8],
+@@ -528,7 +619,7 @@ fn flatten_matrix(matrix: &[Vec<i8>]) -> Vec<u8> {
+     matrix.iter().flatten().map(|&x| x as u8).collect()
+ }
+ 
+-fn threads_partition(pattern: &PeriodicPattern, total_dimension: usize) -> Vec<Vec<usize>> {
++pub fn threads_partition(pattern: &PeriodicPattern, total_dimension: usize) -> Vec<Vec<usize>> {
+     let period = pattern.period() as usize;
+     if !total_dimension.is_multiple_of(period) {
+         panic!("total_dimension must be divisible by pattern period");
