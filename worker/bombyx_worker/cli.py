@@ -134,7 +134,7 @@ def run(args) -> int:
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="bombyx-worker", description=__doc__.splitlines()[0])
+    p = argparse.ArgumentParser(prog="bombyx-worker", description="Bombyx inference worker: run a model on OpenAI Batch lines and mine with its integer matrix multiplications")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="OpenAI Batch request lines on stdin → result lines on stdout, mining while inferring")
     r.add_argument("--model", required=True, help="Hugging Face model directory (Qwen3-1.7B reference)")
