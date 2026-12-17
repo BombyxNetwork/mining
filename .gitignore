@@ -1,0 +1,14 @@
+target/
+node_modules/
+.next/
+*.tsbuildinfo
+next-env.d.ts
+.venv/
+__pycache__/
+*.egg-info/
+*.redb
+*.key
+.env
+.env.*
+!.env.example
+.DS_Store

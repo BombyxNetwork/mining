@@ -10,7 +10,7 @@ struct PouwEngine {
 impl Engine for PouwEngine {
     fn params(&self, net: Network) -> Result<ConsensusParams> {
         Ok(match net {
-            Network::Devnet => ConsensusParams::devnet_pouw(),
+            Network::Devnet | Network::DevnetPouw => ConsensusParams::devnet_pouw(),
             Network::Testnet => ConsensusParams::testnet(),
         })
     }
