@@ -10,6 +10,9 @@ RUN python3 -m venv /opt/worker \
       transformers==4.51.3 numpy==1.26.4 pytest==8.3.4
 RUN /opt/worker/bin/pip install --no-cache-dir --no-deps --timeout 300 --retries 10 \
       --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 \
+ && /opt/worker/bin/pip install --no-cache-dir --only-binary=:all: \
+      xgrammar==0.2.9 apache-tvm-ffi==0.1.16 pydantic==2.14.4 pydantic-core==2.50.5 \
+      annotated-types==0.8.0 typing-inspection==0.4.5 \
  && /opt/worker/bin/pip check
 ENV PATH=/opt/worker/bin:$PATH
 

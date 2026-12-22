@@ -12,6 +12,31 @@ class Request:
     top_p: float = 1.0
     seed: int = 0
     stop: tuple[str, ...] = ()
+    schema: str | None = None
+
+
+MAX_SCHEMA_BYTES = 8192
+
+
+def response_format(v) -> str | None:
+    if not isinstance(v, dict) or v.get("type") not in ("text", "json_object", "json_schema"):
+        raise ValueError("response_format.type must be text, json_object or json_schema")
+    if v["type"] != "json_schema":
+        if set(v) != {"type"}:
+            raise ValueError("response_format has only the key type")
+        return None if v["type"] == "text" else '{"type":"object"}'
+    s = v.get("json_schema")
+    if set(v) != {"type", "json_schema"} or not isinstance(s, dict) or not {"name", "schema"} <= set(s) <= {"name", "schema", "description", "strict"}:
+        raise ValueError("response_format.json_schema has the keys name, schema, and optionally description, strict")
+    name = s["name"]
+    if not isinstance(name, str) or not 1 <= len(name) <= 64 or not all(c.isascii() and (c.isalnum() or c in "_-") for c in name):
+        raise ValueError("response_format.json_schema.name must be 1..=64 characters of [A-Za-z0-9_-]")
+    if not isinstance(s["schema"], dict) or not isinstance(s.get("description", ""), str) or not isinstance(s.get("strict", False), bool):
+        raise ValueError("response_format.json_schema: schema must be an object, description a string, strict a boolean")
+    text = json.dumps(s["schema"], ensure_ascii=False, separators=(",", ":"))
+    if len(text.encode()) > MAX_SCHEMA_BYTES:
+        raise ValueError(f"response_format.json_schema.schema exceeds {MAX_SCHEMA_BYTES} bytes")
+    return text
 
 
 def parse_request(line: bytes, max_output_tokens: int) -> Request:
@@ -47,7 +72,8 @@ def parse_request(line: bytes, max_output_tokens: int) -> Request:
         raise ValueError("top_p must be in (0, 1]")
     if type(seed) is not int:
         raise ValueError("seed must be an integer")
-    return Request(custom_id, body["model"], messages, max_out, float(temperature), float(top_p), seed, tuple(s for s in stop if s))
+    schema = response_format(body["response_format"]) if "response_format" in body else None
+    return Request(custom_id, body["model"], messages, max_out, float(temperature), float(top_p), seed, tuple(s for s in stop if s), schema)
 
 
 def parse_batch(data: bytes, max_output_tokens: int) -> list[Request]:

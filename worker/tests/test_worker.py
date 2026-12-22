@@ -124,6 +124,48 @@ def test_parse_batch_defaults_and_limits():
     assert (b.max_out, b.temperature, b.top_p, b.seed, b.stop) == (5, 0.7, 0.9, -3, ("x",))
 
 
+def test_response_format_is_parsed_to_a_schema():
+    obj = {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}, "strict": True}}
+    a, b, c = parse_batch(b"\n".join([line(), line("r2", response_format={"type": "json_object"}), line("r3", response_format=obj)]), 64)
+    assert (a.schema, b.schema, c.schema) == (None, '{"type":"object"}', '{"type":"object"}')
+    assert parse_batch(line(response_format={"type": "text"}), 64)[0].schema is None
+
+
+@pytest.mark.parametrize(
+    "fmt,why",
+    [
+        ("json", "type"),
+        ({"type": "xml"}, "type"),
+        ({"type": "json_object", "x": 1}, "only the key"),
+        ({"type": "json_schema"}, "keys"),
+        ({"type": "json_schema", "json_schema": {"name": "a b", "schema": {}}}, "name"),
+        ({"type": "json_schema", "json_schema": {"name": "a", "schema": []}}, "schema must"),
+        ({"type": "json_schema", "json_schema": {"name": "a", "schema": {}, "strict": 1}}, "strict"),
+        ({"type": "json_schema", "json_schema": {"name": "a", "schema": {"d": "x" * 8185}}}, "8192"),
+    ],
+)
+def test_response_format_rejects(fmt, why):
+    with pytest.raises(ValueError, match=why):
+        parse_batch(line(response_format=fmt), 64)
+
+
+def test_grammar_forces_schema_and_stops():
+    import xgrammar as xgr
+
+    vocab = [chr(c) for c in range(32, 127)] + [f"<{i}>" for i in range(95, 511)] + ["<eos>"]
+    info = xgr.TokenizerInfo(vocab, xgr.VocabType.RAW, vocab_size=512, stop_token_ids=[511])
+    schema = '{"additionalProperties":false,"properties":{"a":{"enum":[12,345]}},"required":["a"],"type":"object"}'
+    grammar = xgr.GrammarCompiler(info).compile_json_schema(schema, any_whitespace=False)
+    model, (ids, mask) = tiny_qwen3(), tiny_batch()
+    reqs = [Request(str(i), "m", [], 32) for i in range(3)]
+    detok = lambda t: "".join(vocab[i] for i in t)
+    free = generate(model, ids, mask, reqs, {511}, detok)
+    got = generate(model, ids, mask, reqs, {511}, detok, [grammar, None, grammar])
+    assert got[1] == free[1]
+    for text, reason in (got[0], got[2]):
+        assert reason == "stop" and json.loads(text)["a"] in (12, 345), text
+
+
 @pytest.mark.parametrize(
     "data,why",
     [

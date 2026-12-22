@@ -2,6 +2,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 
@@ -59,6 +60,22 @@ def load(model_dir: str, backend, layout: str, log: GemmLog):
     return tok, model, patched
 
 
+def compile_grammars(tok, vocab_size: int, eos: set[int], reqs, lines: list) -> list:
+    grammars = [None] * len(reqs)
+    if not any(r.schema for r in reqs):
+        return grammars
+    import xgrammar as xgr
+
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(tok, vocab_size=vocab_size, stop_token_ids=sorted(eos)))
+    for i, r in enumerate(reqs):
+        if r.schema and lines[i] is None:
+            try:
+                grammars[i] = compiler.compile_json_schema(r.schema, any_whitespace=False)
+            except Exception as e:
+                lines[i] = error_line(r, "invalid_response_format", re.sub(r"^\[[^\]]*\]\s*\S+:\d+:\s*", "", str(e))[:200])
+    return grammars
+
+
 def infer(tok, model, reqs, batch_lines: int) -> list[str]:
     def count(text: str) -> int:
         return len(tok.encode(text, add_special_tokens=False))
@@ -77,10 +94,13 @@ def infer(tok, model, reqs, batch_lines: int) -> list[str]:
             fits.append(i)
         else:
             lines[i] = error_line(r, "context_length_exceeded", f"{len(p)} prompt tokens + {r.max_out} output tokens > {context}")
+    grammars = compile_grammars(tok, model.config.vocab_size, eos, reqs, lines)
+    fits = [i for i in fits if lines[i] is None]
     for at in range(0, len(fits), batch_lines):
         group = fits[at : at + batch_lines]
         enc = tok.pad({"input_ids": [prompts[i] for i in group]}, padding=True, return_tensors="pt")
-        outs = generate(model, enc["input_ids"], enc["attention_mask"], [reqs[i] for i in group], eos, detok)
+        chosen = [grammars[i] for i in group] if any(grammars[i] for i in group) else None
+        outs = generate(model, enc["input_ids"], enc["attention_mask"], [reqs[i] for i in group], eos, detok, chosen)
         for i, (text, reason) in zip(group, outs):
             lines[i] = ok_line(reqs[i], text, reason, count)
     return lines

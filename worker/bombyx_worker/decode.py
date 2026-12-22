@@ -16,9 +16,25 @@ def cut_at_stop(text: str, stop: tuple[str, ...]) -> str | None:
     return text[: min(hits)] if hits else None
 
 
+def constrain(logits: torch.Tensor, matcher) -> torch.Tensor:
+    import xgrammar as xgr
+
+    mask = xgr.allocate_token_bitmask(1, logits.shape[-1])
+    matcher.fill_next_token_bitmask(mask)
+    logits = logits.to(torch.float32).unsqueeze(0)
+    xgr.apply_token_bitmask_inplace(logits, mask)
+    return logits[0]
+
+
 @torch.inference_mode()
-def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int], detok) -> list[tuple[str, str]]:
+def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int], detok, grammars=None) -> list[tuple[str, str]]:
     gens = [torch.Generator().manual_seed(r.seed % 2**63) for r in reqs]
+    if grammars is None:
+        matchers = [None] * len(reqs)
+    else:
+        import xgrammar as xgr
+
+        matchers = [None if g is None else xgr.GrammarMatcher(g, override_stop_tokens=sorted(eos)) for g in grammars]
     tokens: list[list[int]] = [[] for _ in reqs]
     done: list[tuple[str, str] | None] = [None] * len(reqs)
     filler = min(eos, default=0)
@@ -33,7 +49,12 @@ def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int
         for i, req in enumerate(reqs):
             if done[i] is not None:
                 continue
-            t = pick(out.logits[i, -1], req, gens[i])
+            logits = out.logits[i, -1]
+            if matchers[i] is not None:
+                logits = constrain(logits, matchers[i])
+            t = pick(logits, req, gens[i])
+            if matchers[i] is not None and not matchers[i].accept_token(t):
+                raise RuntimeError(f"grammar rejected token {t}")
             if t in eos:
                 done[i] = (detok(tokens[i]), "stop")
                 continue

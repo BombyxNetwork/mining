@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Bombyx inference-mining worker (CPU reference, M13): int7 linear layers whose GEMMs are PoUW mining work"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
-dependencies = ["torch>=2.4", "transformers>=4.51", "numpy>=1.26"]
+dependencies = ["torch>=2.4", "transformers>=4.51", "numpy>=1.26", "xgrammar==0.2.9"]
 
 [project.scripts]
 bombyx-worker = "bombyx_worker.cli:main"
