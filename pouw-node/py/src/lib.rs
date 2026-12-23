@@ -89,7 +89,11 @@ impl Inner {
         *lock(&self.job) = None;
     }
 
-    fn superseded(&self, t: &Template) -> bool {
+    fn superseded(&self, t: &Template, refresh: bool) -> bool {
+        if refresh {
+            self.invalidate();
+            let _ = self.current();
+        }
         self.work.stale(t) || lock(&self.job).as_ref().is_some_and(|j| j.template.header.height > t.header.height)
     }
 
@@ -142,7 +146,7 @@ impl Inner {
     fn prove_loop(self: Arc<Self>, rx: Receiver<HitWork>) {
         let prover = PouwProver::new();
         while let Ok(HitWork { template, plain }) = rx.recv() {
-            if self.superseded(&template) {
+            if self.superseded(&template, !self.solo && !self.plain) {
                 lock(&self.stats).skipped_stale += 1;
                 *lock(&self.busy) -= 1;
                 continue;
@@ -359,6 +363,11 @@ fn plain<'py>(py: Python<'py>, a: &Bound<'py, PyAny>, w: &Bound<'py, Weights>, m
 }
 
 #[pyfunction]
+fn device() -> String {
+    mining::device_name()
+}
+
+#[pyfunction]
 fn minable(m: usize, n: usize, k: usize) -> bool {
     mining::minable(m, n, k)
 }
@@ -369,7 +378,89 @@ fn bombyx_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Weights>()?;
     m.add_function(wrap_pyfunction!(plain, m)?)?;
     m.add_function(wrap_pyfunction!(minable, m)?)?;
+    m.add_function(wrap_pyfunction!(device, m)?)?;
     m.add("INT7_MIN", mining::INT7_MIN)?;
     m.add("INT7_MAX", mining::INT7_MAX)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use bombyx_consensus::{Certificate, ConsensusParams};
+    use bombyx_primitives::U256;
+
+    use super::*;
+
+    struct Pool {
+        height: Arc<AtomicU64>,
+        fetches: Arc<AtomicU64>,
+    }
+
+    impl Work for Pool {
+        fn fetch(&self) -> bombyx_prover::Result<(Template, Target)> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok((template(self.height.load(Ordering::SeqCst)), U256::MAX))
+        }
+        fn submit(&self, _: &Template, _: &Header, _: &Certificate, _: f64) -> bombyx_prover::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    fn template(height: u64) -> Template {
+        let z = Hash48::ZERO;
+        let header = Header {
+            version: bombyx_consensus::HEADER_V3,
+            chain_id: ConsensusParams::devnet_pouw().chain_id,
+            height,
+            parent: z,
+            anchor: z,
+            tx_root: z,
+            state_root: z,
+            vote_key: z,
+            timestamp: 0,
+            target: U256::MAX,
+            kernel_profile_id: 0,
+            statement_commitment: z,
+        };
+        Template { header, reward: 0 }
+    }
+
+    fn inner(height: u64) -> (Inner, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let (h, f) = (Arc::new(AtomicU64::new(height)), Arc::new(AtomicU64::new(0)));
+        let inner = Inner {
+            work: Box::new(Pool { height: Arc::clone(&h), fetches: Arc::clone(&f) }),
+            solo: false,
+            plain: false,
+            refresh: Duration::from_secs(3600),
+            job: Mutex::new(None),
+            submitted: Mutex::new(HashSet::new()),
+            stats: Mutex::new(Stats::default()),
+            busy: Mutex::new(0),
+        };
+        (inner, h, f)
+    }
+
+    #[test]
+    fn refresh_skips_a_hit_once_the_pool_has_moved_on() {
+        let (inner, height, fetches) = inner(5);
+        let mined = inner.current().unwrap().0;
+        height.store(6, Ordering::SeqCst);
+        assert!(!inner.superseded(&mined, false), "the cached job still says height 5");
+        assert!(inner.superseded(&mined, true));
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn refresh_keeps_a_hit_while_its_height_is_current() {
+        let (inner, _, fetches) = inner(5);
+        let mined = inner.current().unwrap().0;
+        assert!(!inner.superseded(&mined, true));
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        assert!(!inner.superseded(&mined, false));
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    }
 }

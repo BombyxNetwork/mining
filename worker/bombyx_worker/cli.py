@@ -143,6 +143,7 @@ def run(args) -> int:
     macs = sum(m * n * k for _, m, n, k in log.shapes)
     mined_macs = sum(m * n * k for _, m, n, k in minable)
     stats = {
+        "device": bombyx_native.device(),
         "layout": layout,
         "int7_layers": len(patched),
         "load_s": round(t1 - t0, 2),

@@ -9,6 +9,9 @@ publish = false
 name = "bombyx_native"
 crate-type = ["cdylib"]
 
+[features]
+metal = ["bombyx-pouw-node/metal"]
+
 [dependencies]
 bombyx-pouw-node = { path = ".." }
 bombyx-prover = { path = "../../crates/bombyx-prover", default-features = false }

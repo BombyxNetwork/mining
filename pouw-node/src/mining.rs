@@ -78,6 +78,43 @@ pub struct Weights {
     n: usize,
     k: usize,
     noise: Mutex<Option<Arc<BNoise>>>,
+    #[cfg(gpu)]
+    gpu: std::sync::OnceLock<Option<bombyx_metal::Weights>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Cpu,
+    Gpu,
+}
+
+#[cfg(gpu)]
+fn metal() -> Option<&'static bombyx_metal::Device> {
+    static DEVICE: std::sync::OnceLock<Option<bombyx_metal::Device>> = std::sync::OnceLock::new();
+    DEVICE
+        .get_or_init(|| {
+            if std::env::var("BOMBYX_DEVICE").as_deref() == Ok("cpu") {
+                return None;
+            }
+            bombyx_metal::Device::new().map_err(|e| eprintln!("[mining] Metal unavailable, using the CPU: {e}")).ok()
+        })
+        .as_ref()
+}
+
+pub fn backend() -> Backend {
+    #[cfg(gpu)]
+    if metal().is_some() {
+        return Backend::Gpu;
+    }
+    Backend::Cpu
+}
+
+pub fn device_name() -> String {
+    #[cfg(gpu)]
+    if let Some(d) = metal() {
+        return format!("metal:{}", d.name);
+    }
+    "cpu".into()
 }
 
 struct BNoise {
@@ -94,7 +131,14 @@ impl Weights {
         ensure!(k <= 1 << 16, "k ≤ 65536 keeps i32 accumulation exact");
         ensure!(bt.len() == n.checked_mul(k).context("n*k")?, "Bᵀ must be n×k");
         ensure!(bt.iter().all(is_int7), "weights must be int7");
-        Ok(Self { bt, n, k, noise: Mutex::new(None) })
+        Ok(Self {
+            bt,
+            n,
+            k,
+            noise: Mutex::new(None),
+            #[cfg(gpu)]
+            gpu: std::sync::OnceLock::new(),
+        })
     }
 
     fn b_noise(&self, job_key: &[u8; 32]) -> Arc<BNoise> {
@@ -110,6 +154,22 @@ impl Weights {
         let b = Arc::new(BNoise { job_key: *job_key, raw_hash, seed, e_bl, e_br_t });
         *slot = Some(b.clone());
         b
+    }
+
+    #[cfg(gpu)]
+    fn on_gpu(&self, b: Backend) -> Option<(&'static bombyx_metal::Device, &bombyx_metal::Weights)> {
+        if b != Backend::Gpu {
+            return None;
+        }
+        let d = metal()?;
+        self.gpu.get_or_init(|| d.weights(&self.bt, self.n, self.k).ok()).as_ref().map(|w| (d, w))
+    }
+
+    pub fn uses_gpu(&self) -> bool {
+        #[cfg(gpu)]
+        return self.on_gpu(Backend::Gpu).is_some();
+        #[cfg(not(gpu))]
+        false
     }
 
     pub fn n(&self) -> usize {
@@ -143,8 +203,23 @@ fn check_a(a: &[i8], m: usize, k: usize) -> Result<()> {
 
 const COL_BLOCK: usize = 16;
 
+pub const GPU_PLAIN_MIN_M: usize = 32;
+
+fn plain_backend(b: Backend, m: usize) -> Backend {
+    if m < GPU_PLAIN_MIN_M { Backend::Cpu } else { b }
+}
+
 pub fn plain_gemm(a: &[i8], w: &Weights, m: usize) -> Result<Vec<i32>> {
+    plain_gemm_on(plain_backend(backend(), m), a, w, m)
+}
+
+pub fn plain_gemm_on(b: Backend, a: &[i8], w: &Weights, m: usize) -> Result<Vec<i32>> {
     check_a(a, m, w.k)?;
+    #[cfg(gpu)]
+    if let Some((d, g)) = w.on_gpu(b) {
+        return d.plain(a, m, g).map_err(anyhow::Error::msg);
+    }
+    let _ = b;
     let (n, k) = (w.n, w.k);
     let mut ct = vec![0i32; n * m];
     ct.par_chunks_mut(COL_BLOCK * m).enumerate().for_each(|(blk, out)| {
@@ -241,21 +316,82 @@ pub fn noised_transcript(
 }
 
 pub fn mine_gemm(job: &Job, a: &[i8], w: &Weights, m: usize, max_proofs: usize) -> Result<GemmOutcome> {
+    mine_gemm_on(backend(), job, a, w, m, max_proofs)
+}
+
+type Scored = ([u32; JACKPOT_SIZE], [u8; 32], bool);
+
+pub fn mine_gemm_on(b: Backend, job: &Job, a: &[i8], w: &Weights, m: usize, max_proofs: usize) -> Result<GemmOutcome> {
     let (bt, n, k) = (w.bt.as_slice(), w.n, w.k);
     if !minable(m, n, k) {
-        return Ok(GemmOutcome { c: plain_gemm(a, w, m)?, tiles: Vec::new(), hits: Vec::new() });
+        return Ok(GemmOutcome { c: plain_gemm_on(plain_backend(b, m), a, w, m)?, tiles: Vec::new(), hits: Vec::new() });
     }
     check_a(a, m, k)?;
     let config = mining_config(k)?;
     let r = rank_for_k(k);
-
     let job_key = compute_job_key(&job.header, &config);
-    let bn = w.b_noise(&job_key);
-    let (e_bl, e_br_t) = (&bn.e_bl, &bn.e_br_t);
-    let a_padded = padded(a);
-    let (hash_a, _) = SEED.bind_roots(&blake3_digest(&a_padded, Some(job_key)), &bn.raw_hash, m as u32, n as u32);
-    let a_seed = blake3_digest(&[&bn.seed[..], &hash_a[..]].concat(), None);
+    let row_tiles = full_tiles(&config.rows_pattern, m);
+    let col_tiles = full_tiles(&config.cols_pattern, n);
+    let bound = extract_difficulty_bound(job.bound_nbits, &config);
 
+    #[cfg(gpu)]
+    let gpu = w.on_gpu(b);
+    #[cfg(not(gpu))]
+    let gpu: Option<((), ())> = None;
+    let (c, scored): (Vec<i32>, Vec<Scored>) = match gpu {
+        #[cfg(gpu)]
+        Some((d, g)) => {
+            let mut le = [0u8; 32];
+            bound.to_little_endian(&mut le);
+            let o = d.mine(&job_key, &le, a, m, g, r, &row_tiles, &col_tiles).map_err(anyhow::Error::msg)?;
+            ensure!(o.jackpots.len() == row_tiles.len() * col_tiles.len(), "GPU returned the wrong tile count");
+            (o.c, o.jackpots.into_iter().zip(o.hashes).zip(o.hits).map(|((j, h), x)| (j, h, x)).collect())
+        }
+        _ => cpu_core(&job_key, bound, a, w, m, &row_tiles, &col_tiles)?,
+    };
+
+    let mut tiles = Vec::with_capacity(scored.len());
+    for (t, (jackpot, jackpot_hash, below)) in scored.into_iter().enumerate() {
+        let (rt, ct) = (t / col_tiles.len(), t % col_tiles.len());
+        let hit = below && check_rank_credit(&config, &jackpot_hash, job.bound_nbits).is_ok();
+        tiles.push(Tile { a_rows: row_tiles[rt].clone(), b_cols: col_tiles[ct].clone(), jackpot, jackpot_hash, hit });
+    }
+
+    let picked: Vec<&Tile> = tiles.iter().filter(|t| t.hit).take(max_proofs).collect();
+    let hits = if picked.is_empty() {
+        Vec::new()
+    } else {
+        let a_tree = pearl_blake3::MerkleTree::new(&padded(a), job_key);
+        let b_tree = pearl_blake3::MerkleTree::new(&padded(bt), job_key);
+        let open = |tree: &pearl_blake3::MerkleTree, idx: &[usize], rows: usize| -> Result<MatrixMerkleProof> {
+            let leaves = pearl_blake3::MerkleTree::compute_leaf_indices_from_rows(idx, (rows, k), BLAKE3_CHUNK_LEN)?;
+            Ok(MatrixMerkleProof { proof: tree.get_multileaf_proof(&leaves), row_indices: idx.to_vec() })
+        };
+        picked
+            .iter()
+            .map(|t| {
+                Ok(PlainProof { m, n, k, noise_rank: r, a: open(&a_tree, &t.a_rows, m)?, bt: open(&b_tree, &t.b_cols, n)?, moe: None })
+            })
+            .collect::<Result<_>>()?
+    };
+    Ok(GemmOutcome { c, tiles, hits })
+}
+
+fn cpu_core(
+    job_key: &[u8; 32],
+    bound: U256,
+    a: &[i8],
+    w: &Weights,
+    m: usize,
+    row_tiles: &[Vec<usize>],
+    col_tiles: &[Vec<usize>],
+) -> Result<(Vec<i32>, Vec<Scored>)> {
+    let (bt, n, k) = (w.bt.as_slice(), w.n, w.k);
+    let r = rank_for_k(k);
+    let bn = w.b_noise(job_key);
+    let (e_bl, e_br_t) = (&bn.e_bl, &bn.e_br_t);
+    let (hash_a, _) = SEED.bind_roots(&blake3_digest(&padded(a), Some(*job_key)), &bn.raw_hash, m as u32, n as u32);
+    let a_seed = blake3_digest(&[&bn.seed[..], &hash_a[..]].concat(), None);
     let e_al = uniform_rows(&SEED_LABEL_A, &a_seed, m, r);
     let e_ar_t = generate_permutation_matrix(&SEED_LABEL_A, &a_seed, k, r);
 
@@ -288,9 +424,7 @@ pub fn mine_gemm(job: &Job, a: &[i8], w: &Weights, m: usize, max_proofs: usize) 
         })
         .collect();
 
-    let row_tiles = full_tiles(&config.rows_pattern, m);
-    let col_tiles = full_tiles(&config.cols_pattern, n);
-    let (c_noised, jackpots) = noised_transcript(&a_noised, &b_noised_t, m, n, k, r, &row_tiles, &col_tiles);
+    let (c_noised, jackpots) = noised_transcript(&a_noised, &b_noised_t, m, n, k, r, row_tiles, col_tiles);
 
     let mut c = vec![0i32; m * n];
     c.par_chunks_mut(n).enumerate().try_for_each(|(i, row)| -> Result<()> {
@@ -302,32 +436,12 @@ pub fn mine_gemm(job: &Job, a: &[i8], w: &Weights, m: usize, max_proofs: usize) 
         }
         Ok(())
     })?;
-    let bound = extract_difficulty_bound(job.bound_nbits, &config);
-    let mut tiles = Vec::with_capacity(jackpots.len());
-    for (t, jackpot) in jackpots.into_iter().enumerate() {
-        let (rt, ct) = (t / col_tiles.len(), t % col_tiles.len());
-        let jackpot_hash = compute_jackpot_hash(&jackpot, a_seed);
-        let hit = U256::from_little_endian(&jackpot_hash) <= bound
-            && check_rank_credit(&config, &jackpot_hash, job.bound_nbits).is_ok();
-        tiles.push(Tile { a_rows: row_tiles[rt].clone(), b_cols: col_tiles[ct].clone(), jackpot, jackpot_hash, hit });
-    }
-
-    let picked: Vec<&Tile> = tiles.iter().filter(|t| t.hit).take(max_proofs).collect();
-    let hits = if picked.is_empty() {
-        Vec::new()
-    } else {
-        let a_tree = pearl_blake3::MerkleTree::new(&a_padded, job_key);
-        let b_tree = pearl_blake3::MerkleTree::new(&padded(bt), job_key);
-        let open = |tree: &pearl_blake3::MerkleTree, idx: &[usize], rows: usize| -> Result<MatrixMerkleProof> {
-            let leaves = pearl_blake3::MerkleTree::compute_leaf_indices_from_rows(idx, (rows, k), BLAKE3_CHUNK_LEN)?;
-            Ok(MatrixMerkleProof { proof: tree.get_multileaf_proof(&leaves), row_indices: idx.to_vec() })
-        };
-        picked
-            .iter()
-            .map(|t| {
-                Ok(PlainProof { m, n, k, noise_rank: r, a: open(&a_tree, &t.a_rows, m)?, bt: open(&b_tree, &t.b_cols, n)?, moe: None })
-            })
-            .collect::<Result<_>>()?
-    };
-    Ok(GemmOutcome { c, tiles, hits })
+    let scored = jackpots
+        .into_iter()
+        .map(|jackpot| {
+            let h = compute_jackpot_hash(&jackpot, a_seed);
+            (jackpot, h, U256::from_little_endian(&h) <= bound)
+        })
+        .collect();
+    Ok((c, scored))
 }
