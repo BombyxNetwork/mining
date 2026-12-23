@@ -5,13 +5,17 @@ use std::time::Instant;
 use bombyx_chain::Chain;
 use bombyx_consensus::{ConsensusParams, Header, MEntry};
 use bombyx_crypto::{Keypair, SpendPolicy, VoteKeypair};
-use bombyx_pouw_node::mining::{INT7_MIN, Job, mine_gemm};
+use bombyx_pouw_node::mining::{INT7_MIN, Job, Weights, mine_gemm};
 use bombyx_pouw_node::plain::{PlainBackend, evaluate, from_plain_proof, meets, seal_plain, to_plain_proof};
 use bombyx_pouw_node::{PouwBackend, job_for};
 use bombyx_pouw::plain::{PlainShare, PlainShareBackend, leaf_indices, sibling_count, tile_indices, total_leaves, verify_plain_share};
 use bombyx_pouw::{CERT_POUW_V2_PQ, PUBLIC_DATA_LEN, PouwV2Work, PublicData, pouw_header, statement_commitment};
 use bombyx_primitives::compact_to_target;
 use zk_pow::v2::ffi::plain_proof::PlainProof;
+
+fn w(bt: &[i8], n: usize, k: usize) -> Weights {
+    Weights::new(bt.to_vec(), n, k).unwrap()
+}
 
 fn int7(len: usize, seed: u64) -> Vec<i8> {
     let mut x = seed;
@@ -40,7 +44,7 @@ fn template(h: u64) -> MEntry {
 fn hits(header: &Header, m: usize, n: usize, k: usize, seed: u64, nbits: u32) -> (Job, Vec<(PlainProof, [u8; 32])>) {
     let j = Job { bound_nbits: nbits, ..job_for(header, header.target).unwrap() };
     let (a, bt) = (int7(m * k, seed), int7(n * k, seed + 100));
-    let out = mine_gemm(&j, &a, &bt, m, n, k, usize::MAX).unwrap();
+    let out = mine_gemm(&j, &a, &w(&bt, n, k), m, usize::MAX).unwrap();
     let hit_tiles: Vec<_> = out.tiles.iter().filter(|t| t.hit).collect();
     assert_eq!(hit_tiles.len(), out.hits.len());
     let v = out.hits.into_iter().zip(hit_tiles).map(|(p, t)| (p, t.jackpot_hash)).collect();
@@ -96,7 +100,7 @@ fn evaluation_matches_miner_tiles_and_bounds() {
     let (m, n, k, seed) = (128, 128, 1024, 9);
     let (_, v) = hits(&b.header, m, n, k, seed, LOOSE);
     let block_job = job_for(&b.header, b.header.target).unwrap();
-    let strict = mine_gemm(&block_job, &int7(m * k, seed), &int7(n * k, seed + 100), m, n, k, 0).unwrap();
+    let strict = mine_gemm(&block_job, &int7(m * k, seed), &w(&int7(n * k, seed + 100), n, k), m, 0).unwrap();
     for (p, jh) in &v {
         let pd = evaluate(&ph, &from_plain_proof(p).unwrap()).unwrap();
         let tile = strict.tiles.iter().find(|t| &t.jackpot_hash == jh).unwrap();

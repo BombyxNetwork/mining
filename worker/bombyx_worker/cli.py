@@ -6,10 +6,13 @@ import re
 import sys
 import time
 
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+
 import torch
 
+from . import conv
 from .decode import generate
-from .linear import LAYOUTS, GemmLog, MiningBackend, PlainBackend, ReferenceBackend, patch_model
+from .linear import LAYOUTS, GemmLog, MiningBackend, PlainBackend, ReferenceBackend, default_layout, patch_model
 from .openai import error_line, ok_line, parse_batch
 
 
@@ -54,10 +57,13 @@ def load(model_dir: str, backend, layout: str, log: GemmLog):
     tok.padding_side = "left"
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    model = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.bfloat16)
+    model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16)
     model.eval()
+    conv.install(model.config.model_type)
+    if layout == "auto":
+        layout = default_layout(model.config.model_type)
     patched = patch_model(model, backend, layout, log)
-    return tok, model, patched
+    return tok, model, patched, layout
 
 
 def compile_grammars(tok, vocab_size: int, eos: set[int], reqs, lines: list) -> list:
@@ -86,7 +92,7 @@ def infer(tok, model, reqs, batch_lines: int) -> list[str]:
     eos = model.generation_config.eos_token_id
     eos = {tok.eos_token_id} if eos is None else set(eos) if isinstance(eos, list) else {eos}
     context = model.config.max_position_embeddings
-    prompts = [tok.apply_chat_template(r.messages, add_generation_prompt=True, enable_thinking=False) for r in reqs]
+    prompts = [tok.apply_chat_template(r.messages, add_generation_prompt=True, enable_thinking=False, return_dict=False) for r in reqs]
     lines: list[str | None] = [None] * len(reqs)
     fits = []
     for i, (r, p) in enumerate(zip(reqs, prompts)):
@@ -123,7 +129,7 @@ def run(args) -> int:
     log = GemmLog()
     backend, miner = build_backend(args)
     t0 = time.time()
-    tok, model, patched = load(args.model, backend, args.layout, log)
+    tok, model, patched, layout = load(args.model, backend, args.layout, log)
     t1 = time.time()
     lines = infer(tok, model, reqs, args.batch_lines)
     t2 = time.time()
@@ -137,7 +143,7 @@ def run(args) -> int:
     macs = sum(m * n * k for _, m, n, k in log.shapes)
     mined_macs = sum(m * n * k for _, m, n, k in minable)
     stats = {
-        "layout": args.layout,
+        "layout": layout,
         "int7_layers": len(patched),
         "load_s": round(t1 - t0, 2),
         "generate_s": round(t2 - t1, 2),
@@ -157,9 +163,9 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="bombyx-worker", description="Bombyx inference worker: run a model on OpenAI Batch lines and mine with its integer matrix multiplications")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="OpenAI Batch request lines on stdin → result lines on stdout, mining while inferring")
-    r.add_argument("--model", required=True, help="Hugging Face model directory (Qwen3-1.7B reference)")
+    r.add_argument("--model", required=True, help="Hugging Face model directory (Qwen3.5-2B or Qwen3)")
     r.add_argument("--backend", choices=("mining", "plain", "reference"), default="mining")
-    r.add_argument("--layout", choices=LAYOUTS, default="mixed")
+    r.add_argument("--layout", choices=LAYOUTS, default="auto", help="int7 layers: auto is all for Qwen3.5 and mixed for Qwen3")
     r.add_argument("--rpc", help="solo: node JSON-RPC host:port (bombyxd run --json-rpc)")
     r.add_argument("--rpc-cookie", help="solo: node cookie file (<node data file>.cookie)")
     r.add_argument("--rpc-user", help="solo: RPC user (with --rpc-password-file)")

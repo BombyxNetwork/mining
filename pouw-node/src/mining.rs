@@ -71,25 +71,62 @@ pub struct GemmOutcome {
     pub hits: Vec<PlainProof>,
 }
 
-fn check_inputs(a: &[i8], bt: &[i8], m: usize, n: usize, k: usize) -> Result<()> {
-    ensure!(m > 0 && n > 0 && k > 0, "empty GEMM");
+pub struct Weights {
+    bt: Vec<i8>,
+    n: usize,
+    k: usize,
+}
+
+impl Weights {
+    pub fn new(bt: Vec<i8>, n: usize, k: usize) -> Result<Self> {
+        ensure!(n > 0 && k > 0, "empty weights");
+        ensure!(k <= 1 << 16, "k ≤ 65536 keeps i32 accumulation exact");
+        ensure!(bt.len() == n.checked_mul(k).context("n*k")?, "Bᵀ must be n×k");
+        ensure!(bt.iter().all(is_int7), "weights must be int7");
+        Ok(Self { bt, n, k })
+    }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    pub fn k(&self) -> usize {
+        self.k
+    }
+}
+
+fn is_int7(v: &i8) -> bool {
+    (INT7_MIN..=INT7_MAX).contains(v)
+}
+
+fn check_a(a: &[i8], m: usize, k: usize) -> Result<()> {
+    ensure!(m > 0, "empty GEMM");
     ensure!(a.len() == m.checked_mul(k).context("m*k")?, "A must be m×k");
-    ensure!(bt.len() == n.checked_mul(k).context("n*k")?, "Bᵀ must be n×k");
-    ensure!(k <= 1 << 16, "k ≤ 65536 keeps i32 accumulation exact");
-    let ok = |v: &i8| (INT7_MIN..=INT7_MAX).contains(v);
-    ensure!(a.iter().all(ok) && bt.iter().all(ok), "values must be int7");
+    ensure!(a.iter().all(is_int7), "activations must be int7");
     Ok(())
 }
 
-pub fn plain_gemm(a: &[i8], bt: &[i8], m: usize, n: usize, k: usize) -> Result<Vec<i32>> {
-    check_inputs(a, bt, m, n, k)?;
-    let mut c = vec![0i32; m * n];
-    c.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
-        let ar = &a[i * k..(i + 1) * k];
-        for (j, out) in row.iter_mut().enumerate() {
-            *out = dot_i8(ar, &bt[j * k..(j + 1) * k]);
+const COL_BLOCK: usize = 16;
+
+pub fn plain_gemm(a: &[i8], w: &Weights, m: usize) -> Result<Vec<i32>> {
+    check_a(a, m, w.k)?;
+    let (n, k) = (w.n, w.k);
+    let mut ct = vec![0i32; n * m];
+    ct.par_chunks_mut(COL_BLOCK * m).enumerate().for_each(|(blk, out)| {
+        for (jj, col) in out.chunks_mut(m).enumerate() {
+            let j = blk * COL_BLOCK + jj;
+            let b = &w.bt[j * k..(j + 1) * k];
+            for (i, o) in col.iter_mut().enumerate() {
+                *o = dot_i8(&a[i * k..(i + 1) * k], b);
+            }
         }
     });
+    let mut c = vec![0i32; m * n];
+    for (j, col) in ct.chunks(m).enumerate() {
+        for (i, &v) in col.iter().enumerate() {
+            c[i * n + j] = v;
+        }
+    }
     Ok(c)
 }
 
@@ -168,11 +205,12 @@ pub fn noised_transcript(
     (c, tiles)
 }
 
-pub fn mine_gemm(job: &Job, a: &[i8], bt: &[i8], m: usize, n: usize, k: usize, max_proofs: usize) -> Result<GemmOutcome> {
+pub fn mine_gemm(job: &Job, a: &[i8], w: &Weights, m: usize, max_proofs: usize) -> Result<GemmOutcome> {
+    let (bt, n, k) = (w.bt.as_slice(), w.n, w.k);
     if !minable(m, n, k) {
-        return Ok(GemmOutcome { c: plain_gemm(a, bt, m, n, k)?, tiles: Vec::new(), hits: Vec::new() });
+        return Ok(GemmOutcome { c: plain_gemm(a, w, m)?, tiles: Vec::new(), hits: Vec::new() });
     }
-    check_inputs(a, bt, m, n, k)?;
+    check_a(a, m, k)?;
     let config = mining_config(k)?;
     let r = rank_for_k(k);
 

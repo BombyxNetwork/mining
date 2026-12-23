@@ -5,7 +5,7 @@ use std::time::Instant;
 use bombyx_chain::{Chain, MinedOutcome};
 use bombyx_consensus::{ConsensusParams, MEntry};
 use bombyx_crypto::{Address, Keypair, SpendPolicy, VoteKeypair};
-use bombyx_pouw_node::mining::{self, INT7_MAX, INT7_MIN, Job, full_tiles, mine_gemm, mining_config, plain_gemm};
+use bombyx_pouw_node::mining::{self, INT7_MAX, INT7_MIN, Job, Weights, full_tiles, mine_gemm, mining_config, plain_gemm};
 use bombyx_pouw_node::{PouwBackend, PouwProver, SEED, job_for};
 use bombyx_pouw::PouwV2Work;
 use bombyx_primitives::Hash48;
@@ -13,6 +13,10 @@ use zk_pow::v2::ffi::plain_proof::MatrixMerkleProof;
 use zk_pow::v2::mine::{build_matrix_proof, compute_job_key, reference_tile_jackpots, threads_partition};
 
 const NOW: u64 = 4_000_000_000;
+
+fn w(bt: &[i8], n: usize, k: usize) -> Weights {
+    Weights::new(bt.to_vec(), n, k).unwrap()
+}
 
 fn int7(len: usize, seed: u64) -> Vec<i8> {
     let mut x = seed;
@@ -72,7 +76,7 @@ fn tiles_match_upstream_oracle() {
     ] {
         let (a, bt) = (int7(m * k, seed), int7(n * k, seed + 100));
         let j = job(&c, nbits);
-        let got = mine_gemm(&j, &a, &bt, m, n, k, 2).unwrap();
+        let got = mine_gemm(&j, &a, &w(&bt, n, k), m, 2).unwrap();
         let cfg = mining_config(k).unwrap();
         let want = reference_tile_jackpots(&rows(&a, k), &rows(&bt, k), j.header, cfg, SEED, Some(j.bound_nbits));
         assert_eq!(got.tiles.len(), want.len(), "{m}x{n}x{k}");
@@ -134,16 +138,16 @@ fn denoised_output_is_bit_exact() {
         (128, 128, 960, 17),
     ] {
         let (a, bt) = (int7(m * k, seed), int7(n * k, seed + 100));
-        let got = mine_gemm(&j, &a, &bt, m, n, k, 1).unwrap();
-        assert_eq!(got.c, plain_gemm(&a, &bt, m, n, k).unwrap(), "{m}x{n}x{k}");
+        let got = mine_gemm(&j, &a, &w(&bt, n, k), m, 1).unwrap();
+        assert_eq!(got.c, plain_gemm(&a, &w(&bt, n, k), m).unwrap(), "{m}x{n}x{k}");
         assert_eq!(got.tiles.is_empty(), !mining::minable(m, n, k));
     }
     let (m, n, k) = (128, 128, 2048);
     for (va, vb) in [(INT7_MIN, INT7_MIN), (INT7_MAX, INT7_MIN), (INT7_MAX, INT7_MAX)] {
         let (a, bt) = (vec![va; m * k], vec![vb; n * k]);
-        assert_eq!(mine_gemm(&j, &a, &bt, m, n, k, 0).unwrap().c, plain_gemm(&a, &bt, m, n, k).unwrap());
+        assert_eq!(mine_gemm(&j, &a, &w(&bt, n, k), m, 0).unwrap().c, plain_gemm(&a, &w(&bt, n, k), m).unwrap());
     }
-    assert!(mine_gemm(&j, &vec![64i8; m * k], &vec![0i8; n * k], m, n, k, 0).is_err());
+    assert!(mine_gemm(&j, &vec![64i8; m * k], &w(&vec![0i8; n * k], n, k), m, 0).is_err());
 }
 
 #[test]
@@ -157,10 +161,10 @@ fn inference_gemm_hit_becomes_accepted_block() {
         let j = job_for(&b.header, b.header.target).unwrap();
         let (a, bt) = (int7(m * k, h * 7), int7(n * k, h * 7 + 1));
         let t = Instant::now();
-        let out = mine_gemm(&j, &a, &bt, m, n, k, 1).unwrap();
+        let out = mine_gemm(&j, &a, &w(&bt, n, k), m, 1).unwrap();
         let gemm_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        let plain = plain_gemm(&a, &bt, m, n, k).unwrap();
+        let plain = plain_gemm(&a, &w(&bt, n, k), m).unwrap();
         let plain_ms = t.elapsed().as_secs_f64() * 1e3;
         assert_eq!(out.c, plain);
         let hit = out.hits.first().expect("devnet start target is saturated: tiles must hit");
@@ -179,7 +183,7 @@ fn inference_gemm_hit_becomes_accepted_block() {
     let mut other = template(&c, &parent, 9);
     let j = job_for(&template(&c, &parent, 4).header, other.header.target).unwrap();
     let (m, n, k) = (128, 128, 2048);
-    let out = mine_gemm(&j, &int7(m * k, 77), &int7(n * k, 78), m, n, k, 1).unwrap();
+    let out = mine_gemm(&j, &int7(m * k, 77), &w(&int7(n * k, 78), n, k), m, 1).unwrap();
     let hit = out.hits.first().unwrap();
     match prover.prove_plain(&mut other.header, hit) {
         Err(_) => {}
@@ -308,4 +312,34 @@ fn x3_transcript_vectors() {
         bytes.extend(jps.iter().flatten().flat_map(|v| v.to_le_bytes()));
         assert_eq!(tagged_hash(b"bombyx/test/x3-transcript", &bytes).to_string(), digest, "{m}x{n}x{k}");
     }
+}
+
+#[test]
+fn plain_gemm_equals_naive_on_every_shape() {
+    let naive = |a: &[i8], bt: &[i8], m: usize, n: usize, k: usize| -> Vec<i32> {
+        let mut c = vec![0i32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                c[i * n + j] = (0..k).map(|t| i32::from(a[i * k + t]) * i32::from(bt[j * k + t])).sum();
+            }
+        }
+        c
+    };
+    for (m, n, k, seed) in [(1, 1, 1, 30u64), (1, 33, 64, 31), (3, 17, 5, 32), (4, 6144 / 64, 2048, 33), (5, 16, 31, 34), (74, 100, 96, 35)] {
+        let (a, bt) = (int7(m * k, seed), int7(n * k, seed + 100));
+        assert_eq!(plain_gemm(&a, &w(&bt, n, k), m).unwrap(), naive(&a, &bt, m, n, k), "{m}x{n}x{k}");
+    }
+    for (va, vb) in [(INT7_MIN, INT7_MIN), (INT7_MAX, INT7_MIN)] {
+        let (m, n, k) = (2, 19, 65536);
+        let (a, bt) = (vec![va; m * k], vec![vb; n * k]);
+        assert_eq!(plain_gemm(&a, &w(&bt, n, k), m).unwrap(), naive(&a, &bt, m, n, k));
+    }
+    assert!(Weights::new(vec![64; 8], 2, 4).is_err());
+    assert!(Weights::new(vec![0; 8], 3, 4).is_err());
+    assert!(Weights::new(Vec::new(), 0, 4).is_err());
+    assert!(Weights::new(vec![0; 1 << 17], 1, 1 << 17).is_err());
+    let ws = w(&[1; 8], 2, 4);
+    assert!(plain_gemm(&[0; 7], &ws, 2).is_err());
+    assert!(plain_gemm(&[-65; 4], &ws, 1).is_err());
+    assert!(plain_gemm(&[], &ws, 0).is_err());
 }

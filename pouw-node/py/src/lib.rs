@@ -16,8 +16,8 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-pub const MAX_SHARES_PER_GEMM: usize = 4;
-const QUEUE: usize = 16;
+pub const MAX_SHARES_PER_GEMM: usize = 1;
+const PENDING: u64 = 2;
 
 #[derive(Default, Clone)]
 struct Stats {
@@ -27,6 +27,8 @@ struct Stats {
     hits: u64,
     queued: u64,
     dropped: u64,
+    skipped_busy: u64,
+    skipped_stale: u64,
     proved: u64,
     prove_errors: u64,
     accepted: u64,
@@ -87,13 +89,21 @@ impl Inner {
         *lock(&self.job) = None;
     }
 
-    fn gemm(&self, tx: &SyncSender<HitWork>, a: &[i8], bt: &[i8], m: usize, n: usize, k: usize) -> Result<Vec<i32>, String> {
+    fn superseded(&self, t: &Template) -> bool {
+        self.work.stale(t) || lock(&self.job).as_ref().is_some_and(|j| j.template.header.height > t.header.height)
+    }
+
+    fn gemm(&self, tx: &SyncSender<HitWork>, a: &[i8], w: &mining::Weights, m: usize) -> Result<Vec<i32>, String> {
         lock(&self.stats).gemms += 1;
-        if !mining::minable(m, n, k) {
-            return plain_gemm(a, bt, m, n, k).map_err(|e| format!("{e:#}"));
+        if !mining::minable(m, w.n(), w.k()) {
+            return plain_gemm(a, w, m).map_err(|e| format!("{e:#}"));
+        }
+        if *lock(&self.busy) >= PENDING {
+            lock(&self.stats).skipped_busy += 1;
+            return plain_gemm(a, w, m).map_err(|e| format!("{e:#}"));
         }
         let Some((template, bound)) = self.current().filter(|(t, _)| t.header.timestamp <= now() + 2) else {
-            return plain_gemm(a, bt, m, n, k).map_err(|e| format!("{e:#}"));
+            return plain_gemm(a, w, m).map_err(|e| format!("{e:#}"));
         };
         let job = job_for(&template.header, bound).map_err(|e| format!("{e:#}"))?;
         let want = if !self.solo {
@@ -104,7 +114,7 @@ impl Inner {
             1
         };
         let t = Instant::now();
-        let out = mine_gemm(&job, a, bt, m, n, k, want).map_err(|e| format!("{e:#}"))?;
+        let out = mine_gemm(&job, a, w, m, want).map_err(|e| format!("{e:#}"))?;
         let mine_secs = t.elapsed().as_secs_f64();
         let dup = self.solo && !out.hits.is_empty() && !lock(&self.submitted).insert(template.header.parent);
         let send: Vec<PlainProof> = if dup { Vec::new() } else { out.hits };
@@ -132,6 +142,11 @@ impl Inner {
     fn prove_loop(self: Arc<Self>, rx: Receiver<HitWork>) {
         let prover = PouwProver::new();
         while let Ok(HitWork { template, plain }) = rx.recv() {
+            if self.superseded(&template) {
+                lock(&self.stats).skipped_stale += 1;
+                *lock(&self.busy) -= 1;
+                continue;
+            }
             let mut h: Header = template.header;
             let t = Instant::now();
             let r = if self.plain { seal_plain(&mut h, &plain) } else { prover.prove_plain(&mut h, &plain) };
@@ -187,6 +202,35 @@ fn i32_bytes<'py>(py: Python<'py>, c: &[i32]) -> Bound<'py, PyBytes> {
         b.extend_from_slice(&v.to_le_bytes());
     }
     PyBytes::new(py, &b)
+}
+
+#[pyclass(frozen)]
+struct Weights(Arc<mining::Weights>);
+
+#[pymethods]
+impl Weights {
+    #[new]
+    fn new(py: Python<'_>, bt: &Bound<'_, PyAny>, n: usize, k: usize) -> PyResult<Self> {
+        let len = n.checked_mul(k).ok_or_else(|| PyValueError::new_err("n*k overflows"))?;
+        let bt = int8_buffer(py, bt, len, "bt")?;
+        let w = py.allow_threads(move || mining::Weights::new(bt, n, k)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        Ok(Self(Arc::new(w)))
+    }
+
+    #[getter]
+    fn n(&self) -> usize {
+        self.0.n()
+    }
+
+    #[getter]
+    fn k(&self) -> usize {
+        self.0.k()
+    }
+}
+
+fn activations(py: Python<'_>, a: &Bound<'_, PyAny>, m: usize, k: usize) -> PyResult<Vec<i8>> {
+    let len = m.checked_mul(k).ok_or_else(|| PyValueError::new_err("m*k overflows"))?;
+    int8_buffer(py, a, len, "a")
 }
 
 #[pyclass]
@@ -245,7 +289,7 @@ impl Miner {
             stats: Mutex::new(Stats::default()),
             busy: Mutex::new(0),
         });
-        let (tx, rx) = sync_channel(QUEUE);
+        let (tx, rx) = sync_channel(PENDING as usize);
         let worker = Arc::clone(&inner);
         thread::Builder::new()
             .name("bombyx-prove".into())
@@ -254,19 +298,11 @@ impl Miner {
         Ok(Self { inner, tx })
     }
 
-    fn gemm<'py>(
-        &self,
-        py: Python<'py>,
-        a: &Bound<'py, PyAny>,
-        bt: &Bound<'py, PyAny>,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        let a = int8_buffer(py, a, m * k, "a")?;
-        let bt = int8_buffer(py, bt, n * k, "bt")?;
+    fn gemm<'py>(&self, py: Python<'py>, a: &Bound<'py, PyAny>, w: &Bound<'py, Weights>, m: usize) -> PyResult<Bound<'py, PyBytes>> {
+        let w = Arc::clone(&w.get().0);
+        let a = activations(py, a, m, w.k())?;
         let (inner, tx) = (Arc::clone(&self.inner), self.tx.clone());
-        let c = py.allow_threads(move || inner.gemm(&tx, &a, &bt, m, n, k)).map_err(PyValueError::new_err)?;
+        let c = py.allow_threads(move || inner.gemm(&tx, &a, &w, m)).map_err(PyValueError::new_err)?;
         Ok(i32_bytes(py, &c))
     }
 
@@ -280,6 +316,8 @@ impl Miner {
             ("hits", s.hits),
             ("queued", s.queued),
             ("dropped", s.dropped),
+            ("skipped_busy", s.skipped_busy),
+            ("skipped_stale", s.skipped_stale),
             ("proved", s.proved),
             ("prove_errors", s.prove_errors),
             ("accepted", s.accepted),
@@ -313,10 +351,10 @@ impl Miner {
 }
 
 #[pyfunction]
-fn plain<'py>(py: Python<'py>, a: &Bound<'py, PyAny>, bt: &Bound<'py, PyAny>, m: usize, n: usize, k: usize) -> PyResult<Bound<'py, PyBytes>> {
-    let a = int8_buffer(py, a, m * k, "a")?;
-    let bt = int8_buffer(py, bt, n * k, "bt")?;
-    let c = py.allow_threads(move || plain_gemm(&a, &bt, m, n, k)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+fn plain<'py>(py: Python<'py>, a: &Bound<'py, PyAny>, w: &Bound<'py, Weights>, m: usize) -> PyResult<Bound<'py, PyBytes>> {
+    let w = Arc::clone(&w.get().0);
+    let a = activations(py, a, m, w.k())?;
+    let c = py.allow_threads(move || plain_gemm(&a, &w, m)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
     Ok(i32_bytes(py, &c))
 }
 
@@ -328,6 +366,7 @@ fn minable(m: usize, n: usize, k: usize) -> bool {
 #[pymodule]
 fn bombyx_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Miner>()?;
+    m.add_class::<Weights>()?;
     m.add_function(wrap_pyfunction!(plain, m)?)?;
     m.add_function(wrap_pyfunction!(minable, m)?)?;
     m.add("INT7_MIN", mining::INT7_MIN)?;

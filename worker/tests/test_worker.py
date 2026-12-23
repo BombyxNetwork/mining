@@ -7,7 +7,8 @@ from torch import nn
 
 import bombyx_native
 from bombyx_worker.decode import generate, pick
-from bombyx_worker.linear import GemmLog, Int7Linear, PlainBackend, ReferenceBackend, patch_model, scheme
+from bombyx_worker import conv
+from bombyx_worker.linear import GemmLog, Int7Linear, PlainBackend, ReferenceBackend, default_layout, patch_model, scheme
 from bombyx_worker.openai import Request, error_line, ok_line, parse_batch
 from bombyx_worker.quant import INT7_MAX, quant_rows
 
@@ -50,12 +51,20 @@ def test_plain_shares_needs_pool():
 
 def test_plain_gemm_rejects_bad_input():
     a = np.zeros((4, 8), dtype=np.int8)
+    w = bombyx_native.Weights(a, 4, 8)
+    assert (w.n, w.k) == (4, 8)
     with pytest.raises(ValueError):
-        bombyx_native.plain(a, a, 4, 4, 9)
+        bombyx_native.Weights(a, 4, 9)
     with pytest.raises(ValueError):
-        bombyx_native.plain(np.full((4, 8), 64, dtype=np.int8), a, 4, 4, 8)
+        bombyx_native.Weights(np.full((4, 8), 64, dtype=np.int8), 4, 8)
     with pytest.raises(ValueError):
-        bombyx_native.plain(np.zeros((4, 8), dtype=np.int32), a, 4, 4, 8)
+        bombyx_native.Weights(np.zeros((4, 8), dtype=np.int32), 4, 8)
+    with pytest.raises(ValueError):
+        bombyx_native.plain(np.zeros((3, 8), dtype=np.int8), w, 4)
+    with pytest.raises(ValueError):
+        bombyx_native.plain(np.full((4, 8), -65, dtype=np.int8), w, 4)
+    with pytest.raises(TypeError):
+        bombyx_native.plain(a, a, 4)
 
 
 @pytest.mark.parametrize("m,k,n", [(130, 2048, 256), (16, 2048, 96), (128, 6144, 80)])
@@ -78,6 +87,87 @@ def test_mixed_layout():
     assert not scheme("model.layers.27.mlp.down_proj", L, "mixed")
     assert scheme("model.layers.27.mlp.down_proj", L, "all")
     assert not scheme("lm_head", L, "all")
+
+
+def test_qwen35_layers_and_default_layout():
+    for proj in ("in_proj_qkv", "in_proj_z", "out_proj"):
+        assert scheme(f"model.layers.0.linear_attn.{proj}", 24, "all")
+    for proj in ("in_proj_a", "in_proj_b", "conv1d"):
+        assert not scheme(f"model.layers.0.linear_attn.{proj}", 24, "all")
+    assert default_layout("qwen3_5_text") == "all" and default_layout("qwen3") == "mixed"
+
+
+def tiny_qwen35(dtype=torch.bfloat16):
+    from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+    torch.manual_seed(0)
+    cfg = Qwen3_5TextConfig(
+        vocab_size=512,
+        hidden_size=2048,
+        intermediate_size=2048,
+        num_hidden_layers=4,
+        layer_types=["linear_attention"] * 3 + ["full_attention"],
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_num_key_heads=16,
+        linear_num_value_heads=16,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        max_position_embeddings=256,
+        tie_word_embeddings=True,
+    )
+    return Qwen3_5ForCausalLM(cfg).to(dtype).eval()
+
+
+@pytest.fixture
+def fast_conv(monkeypatch):
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as m
+
+    for name in ("causal_conv1d_update", "causal_conv1d_fn"):
+        monkeypatch.setattr(m, name, getattr(m, name))
+    return m
+
+
+def test_conv_install_keeps_qwen35_outputs(fast_conv):
+    model, (ids, mask) = tiny_qwen35(torch.float32), tiny_batch()
+    reqs = [Request(str(i), "m", [], 4) for i in range(3)]
+    with torch.inference_mode():
+        before = model(ids, attention_mask=mask).logits
+    plain = generate(model, ids, mask, reqs, set(), words)
+    assert conv.install(model.config.model_type) and not conv.install("qwen3")
+    assert fast_conv.causal_conv1d_update is conv.conv1d_update
+    with torch.inference_mode():
+        after = model(ids, attention_mask=mask).logits
+    torch.testing.assert_close(after, before, rtol=1e-4, atol=1e-4)
+    assert generate(model, ids, mask, reqs, set(), words) == plain
+
+
+def test_qwen35_left_padding_matches_single_lines(fast_conv):
+    conv.install("qwen3_5_text")
+    model, (ids, mask) = tiny_qwen35(torch.float32), tiny_batch()
+    reqs = [Request(str(i), "m", [], 6) for i in range(3)]
+    batch = generate(model, ids, mask, reqs, set(), words)
+    for i, r in enumerate(reqs):
+        keep = mask[i].bool()
+        one = generate(model, ids[i : i + 1, keep], mask[i : i + 1, keep], [r], set(), words)
+        assert one[0] == batch[i]
+
+
+def test_tiny_qwen35_native_logits_equal_reference(fast_conv):
+    conv.install("qwen3_5_text")
+    ids = torch.randint(0, 512, (1, 128), generator=torch.Generator().manual_seed(1))
+    logits = []
+    for backend in (ReferenceBackend(), PlainBackend()):
+        model = tiny_qwen35()
+        log = GemmLog()
+        assert len(patch_model(model, backend, "auto", log)) == 25
+        with torch.inference_mode():
+            logits.append(model(ids).logits)
+        assert len(log.shapes) == 25
+        assert all(bombyx_native.minable(m, n, k) for _, m, n, k in log.shapes)
+    assert torch.equal(logits[0], logits[1])
 
 
 def tiny_qwen3():

@@ -42,9 +42,9 @@ def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int
     pos = (mask.cumsum(-1) - 1).clamp(min=0)
     while True:
         out = model(
-            input_ids=ids, attention_mask=mask, position_ids=pos, past_key_values=cache, use_cache=True, logits_to_keep=1
+            input_ids=ids, attention_mask=mask, position_ids=pos, cache=cache, use_cache=True, logits_to_keep=1
         )
-        cache = out.past_key_values
+        cache = out.cache
         step = [filler] * len(reqs)
         for i, req in enumerate(reqs):
             if done[i] is not None:
