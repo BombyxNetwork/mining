@@ -44,6 +44,17 @@ def test_plain_shares_choice():
         plain_shares_enabled(True, "Forbid")
 
 
+def test_output_limit_comes_from_the_model_manifest(tmp_path):
+    from bombyx_worker.cli import manifest_max_output
+
+    assert manifest_max_output(str(tmp_path)) == 1024
+    (tmp_path / "manifest.json").write_text(json.dumps({"name": "qwen3.5-4b", "max_output_tokens": 512}))
+    assert manifest_max_output(str(tmp_path)) == 512
+    (tmp_path / "manifest.json").write_text(json.dumps({"max_output_tokens": "512"}))
+    with pytest.raises(SystemExit):
+        manifest_max_output(str(tmp_path))
+
+
 def test_plain_shares_needs_pool():
     with pytest.raises(ValueError, match="pool mode"):
         bombyx_native.Miner(rpc="127.0.0.1:1", payee="00" * 32, plain_shares=True)

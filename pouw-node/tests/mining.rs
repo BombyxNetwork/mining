@@ -105,6 +105,34 @@ fn tiles_match_upstream_oracle() {
 
 #[test]
 #[ignore = "requires the upstream proof library; runs only inside Docker"]
+fn reused_weights_match_upstream_across_jobs() {
+    let c = chain();
+    let (m, n, k) = (128, 256, 2048);
+    let bt = int7(n * k, 40);
+    let weights = w(&bt, n, k);
+    let cfg = mining_config(k).unwrap();
+    let jobs: Vec<Job> = (1..=2)
+        .map(|h| {
+            let b = template(&c, &genesis_m(&c), h);
+            let j = job_for(&b.header, b.header.target).unwrap();
+            Job { bound_nbits: 0x2000_ffff, ..j }
+        })
+        .collect();
+    assert_ne!(compute_job_key(&jobs[0].header, &cfg), compute_job_key(&jobs[1].header, &cfg));
+    for (step, (ji, seed)) in [(0usize, 41u64), (0, 42), (1, 43), (0, 44)].into_iter().enumerate() {
+        let (j, a) = (&jobs[ji], int7(m * k, seed));
+        let got = mine_gemm(j, &a, &weights, m, 0).unwrap();
+        let want = reference_tile_jackpots(&rows(&a, k), &rows(&bt, k), j.header, mining_config(k).unwrap(), SEED, Some(j.bound_nbits));
+        assert_eq!(got.tiles.len(), want.len());
+        for (g, w) in got.tiles.iter().zip(&want) {
+            assert_eq!((g.jackpot, g.jackpot_hash, g.hit), (w.jackpot, w.jackpot_hash, w.hit), "step {step}");
+        }
+        assert_eq!(got.c, plain_gemm(&a, &weights, m).unwrap(), "step {step}");
+    }
+}
+
+#[test]
+#[ignore = "requires the upstream proof library; runs only inside Docker"]
 fn full_tiles_match_threads_partition() {
     let cfg = mining_config(2048).unwrap();
     for dim in [128usize, 256, 512] {

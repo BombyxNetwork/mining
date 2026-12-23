@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex, PoisonError};
+
 use anyhow::{Context, Result, ensure};
 use primitive_types::U256;
 use rayon::prelude::*;
@@ -9,8 +11,8 @@ use zk_pow::v2::circuit::pearl_noise::{
 };
 use zk_pow::v2::circuit::pearl_program::{JACKPOT_SIZE, LROT_PER_TILE};
 pub use zk_pow::v2::ffi::plain_proof::{MatrixMerkleProof, PlainProof};
-use pearl_blake3::BLAKE3_CHUNK_LEN;
-use zk_pow::v2::mine::{compute_commitment_hash_with_offsets, compute_job_key};
+use pearl_blake3::{BLAKE3_CHUNK_LEN, blake3_digest};
+use zk_pow::v2::mine::compute_job_key;
 
 use crate::{SEED, check_rank_credit};
 
@@ -75,6 +77,15 @@ pub struct Weights {
     bt: Vec<i8>,
     n: usize,
     k: usize,
+    noise: Mutex<Option<Arc<BNoise>>>,
+}
+
+struct BNoise {
+    job_key: [u8; 32],
+    raw_hash: [u8; 32],
+    seed: [u8; 32],
+    e_bl: Vec<u32>,
+    e_br_t: Vec<Vec<i8>>,
 }
 
 impl Weights {
@@ -83,7 +94,22 @@ impl Weights {
         ensure!(k <= 1 << 16, "k ≤ 65536 keeps i32 accumulation exact");
         ensure!(bt.len() == n.checked_mul(k).context("n*k")?, "Bᵀ must be n×k");
         ensure!(bt.iter().all(is_int7), "weights must be int7");
-        Ok(Self { bt, n, k })
+        Ok(Self { bt, n, k, noise: Mutex::new(None) })
+    }
+
+    fn b_noise(&self, job_key: &[u8; 32]) -> Arc<BNoise> {
+        let mut slot = self.noise.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(b) = slot.as_ref().filter(|b| &b.job_key == job_key) {
+            return b.clone();
+        }
+        let raw_hash = blake3_digest(&padded(&self.bt), Some(*job_key));
+        let (_, hash_b) = SEED.bind_roots(&raw_hash, &raw_hash, 0, self.n as u32);
+        let seed = blake3_digest(&[&job_key[..], &hash_b[..]].concat(), None);
+        let e_bl = generate_permutation_matrix(&SEED_LABEL_B, &seed, self.k, rank_for_k(self.k));
+        let e_br_t = uniform_rows(&SEED_LABEL_B, &seed, self.n, rank_for_k(self.k));
+        let b = Arc::new(BNoise { job_key: *job_key, raw_hash, seed, e_bl, e_br_t });
+        *slot = Some(b.clone());
+        b
     }
 
     pub fn n(&self) -> usize {
@@ -93,6 +119,15 @@ impl Weights {
     pub fn k(&self) -> usize {
         self.k
     }
+}
+
+fn padded(x: &[i8]) -> Vec<u8> {
+    pearl_blake3::pad_to_chunk_boundary(&x.iter().map(|&v| v as u8).collect::<Vec<u8>>())
+}
+
+fn uniform_rows(label: &[u8; 32], seed: &[u8; 32], rows: usize, r: usize) -> Vec<Vec<i8>> {
+    let idx: Vec<usize> = (0..rows).collect();
+    idx.par_chunks(64).flat_map_iter(|c| generate_uniform_random_matrix(label, seed, c, r)).collect()
 }
 
 fn is_int7(v: &i8) -> bool {
@@ -215,58 +250,47 @@ pub fn mine_gemm(job: &Job, a: &[i8], w: &Weights, m: usize, max_proofs: usize) 
     let r = rank_for_k(k);
 
     let job_key = compute_job_key(&job.header, &config);
-    let as_bytes = |x: &[i8]| x.iter().map(|&v| v as u8).collect::<Vec<u8>>();
-    let a_padded = pearl_blake3::pad_to_chunk_boundary(&as_bytes(a));
-    let b_padded = pearl_blake3::pad_to_chunk_boundary(&as_bytes(bt));
-    let (b_seed, a_seed, _) =
-        compute_commitment_hash_with_offsets(&job_key, &a_padded, &b_padded, None, SEED, m as u32, n as u32);
+    let bn = w.b_noise(&job_key);
+    let (e_bl, e_br_t) = (&bn.e_bl, &bn.e_br_t);
+    let a_padded = padded(a);
+    let (hash_a, _) = SEED.bind_roots(&blake3_digest(&a_padded, Some(job_key)), &bn.raw_hash, m as u32, n as u32);
+    let a_seed = blake3_digest(&[&bn.seed[..], &hash_a[..]].concat(), None);
 
-    let all_rows: Vec<usize> = (0..m).collect();
-    let all_cols: Vec<usize> = (0..n).collect();
-    let e_al = generate_uniform_random_matrix(&SEED_LABEL_A, &a_seed, &all_rows, r);
+    let e_al = uniform_rows(&SEED_LABEL_A, &a_seed, m, r);
     let e_ar_t = generate_permutation_matrix(&SEED_LABEL_A, &a_seed, k, r);
-    let e_bl = generate_permutation_matrix(&SEED_LABEL_B, &b_seed, k, r);
-    let e_br_t = generate_uniform_random_matrix(&SEED_LABEL_B, &b_seed, &all_cols, r);
 
-    let a_noised: Vec<i8> = (0..m)
-        .into_par_iter()
-        .flat_map_iter(|i| {
+    let mut a_noised = vec![0i8; m * k];
+    let p: Vec<Vec<i64>> = a_noised
+        .par_chunks_mut(k)
+        .enumerate()
+        .map(|(i, out)| {
             let (row, al) = (&a[i * k..(i + 1) * k], &e_al[i]);
-            row.iter().zip(&e_ar_t).map(move |(&v, &f)| v + al[f as usize])
+            let mut v = vec![0i64; r];
+            for (((o, &x), &f), &g) in out.iter_mut().zip(row).zip(&e_ar_t).zip(e_bl) {
+                *o = x + al[f as usize];
+                v[g as usize] += i64::from(x);
+            }
+            v
         })
         .collect();
-    let b_noised_t: Vec<i8> = (0..n)
-        .into_par_iter()
-        .flat_map_iter(|j| {
+    let mut b_noised_t = vec![0i8; n * k];
+    let q_t: Vec<Vec<i64>> = b_noised_t
+        .par_chunks_mut(k)
+        .enumerate()
+        .map(|(j, out)| {
             let (col, br) = (&bt[j * k..(j + 1) * k], &e_br_t[j]);
-            col.iter().zip(&e_bl).map(move |(&v, &f)| v + br[f as usize])
+            let mut v = vec![0i64; r];
+            for (((o, &x), &f), &g) in out.iter_mut().zip(col).zip(e_bl).zip(&e_ar_t) {
+                *o = x + br[f as usize];
+                v[g as usize] += i64::from(*o);
+            }
+            v
         })
         .collect();
 
     let row_tiles = full_tiles(&config.rows_pattern, m);
     let col_tiles = full_tiles(&config.cols_pattern, n);
     let (c_noised, jackpots) = noised_transcript(&a_noised, &b_noised_t, m, n, k, r, &row_tiles, &col_tiles);
-
-    let p: Vec<Vec<i64>> = (0..m)
-        .into_par_iter()
-        .map(|i| {
-            let mut v = vec![0i64; r];
-            for (&x, &f) in a[i * k..(i + 1) * k].iter().zip(&e_bl) {
-                v[f as usize] += i64::from(x);
-            }
-            v
-        })
-        .collect();
-    let q_t: Vec<Vec<i64>> = (0..n)
-        .into_par_iter()
-        .map(|j| {
-            let mut v = vec![0i64; r];
-            for (&x, &f) in b_noised_t[j * k..(j + 1) * k].iter().zip(&e_ar_t) {
-                v[f as usize] += i64::from(x);
-            }
-            v
-        })
-        .collect();
 
     let mut c = vec![0i32; m * n];
     c.par_chunks_mut(n).enumerate().try_for_each(|(i, row)| -> Result<()> {
@@ -293,7 +317,7 @@ pub fn mine_gemm(job: &Job, a: &[i8], w: &Weights, m: usize, max_proofs: usize) 
         Vec::new()
     } else {
         let a_tree = pearl_blake3::MerkleTree::new(&a_padded, job_key);
-        let b_tree = pearl_blake3::MerkleTree::new(&b_padded, job_key);
+        let b_tree = pearl_blake3::MerkleTree::new(&padded(bt), job_key);
         let open = |tree: &pearl_blake3::MerkleTree, idx: &[usize], rows: usize| -> Result<MatrixMerkleProof> {
             let leaves = pearl_blake3::MerkleTree::compute_leaf_indices_from_rows(idx, (rows, k), BLAKE3_CHUNK_LEN)?;
             Ok(MatrixMerkleProof { proof: tree.get_multileaf_proof(&leaves), row_indices: idx.to_vec() })

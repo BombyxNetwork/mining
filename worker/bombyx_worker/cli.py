@@ -159,6 +159,17 @@ def run(args) -> int:
     return 0
 
 
+def manifest_max_output(model_dir: str) -> int:
+    path = os.path.join(model_dir, "manifest.json")
+    if not os.path.isfile(path):
+        return 1024
+    with open(path, "rb") as f:
+        value = json.load(f).get("max_output_tokens")
+    if type(value) is not int:
+        raise SystemExit(f"{path}: max_output_tokens must be an integer")
+    return value
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="bombyx-worker", description="Bombyx inference worker: run a model on OpenAI Batch lines and mine with its integer matrix multiplications")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -186,11 +197,15 @@ def main(argv=None) -> int:
         help="hold a shared lock on this file while running, so a random-matrix miner started with --yield-to pauses",
     )
     r.add_argument("--refresh-ms", type=int, default=500)
-    r.add_argument("--max-output-tokens", type=int, default=1024, help="the model manifest's max_output_tokens")
+    r.add_argument(
+        "--max-output-tokens", type=int, help="per-request output limit; defaults to max_output_tokens of manifest.json in --model, else 1024"
+    )
     r.add_argument("--batch-lines", type=int, default=16, help="maximum request lines per forward pass")
     r.add_argument("--threads", type=int, default=8)
     r.add_argument("--proof-wait-s", type=float, default=120.0, help="wait for queued proofs before exiting")
     args = p.parse_args(argv)
+    if args.max_output_tokens is None:
+        args.max_output_tokens = manifest_max_output(args.model)
     if args.batch_lines < 1 or args.max_output_tokens < 1:
         p.error("--batch-lines and --max-output-tokens must be at least 1")
     return run(args)
