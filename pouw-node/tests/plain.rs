@@ -34,7 +34,7 @@ fn int7(len: usize, seed: u64) -> Vec<i8> {
 fn template(h: u64) -> MEntry {
     let p = ConsensusParams::devnet_pouw();
     let c = Chain::open_in_memory(p.clone(), Box::new(PouwV2Work::new(PouwBackend::new().unwrap()))).unwrap();
-    let payee = SpendPolicy::MlDsa87(Keypair::from_seed(&[7; 32]).public_key().clone()).address();
+    let payee = SpendPolicy::MlDsa65(Keypair::from_seed(&[7; 32]).public_key().clone()).address();
     let vote_pk = VoteKeypair::from_seed(&[8; 32]).public_key().clone();
     let (tip, t) = c.tip().unwrap();
     let (header, coinbase) = c.mined_template(&tip, &t.last_mined, payee, vote_pk.key_id(), p.genesis_timestamp + 120 * h).unwrap();

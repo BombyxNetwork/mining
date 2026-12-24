@@ -25,7 +25,7 @@ fn int7(len: usize, seed: u64) -> Vec<i8> {
 fn jobs() -> Vec<Job> {
     let c = Chain::open_in_memory(ConsensusParams::devnet_pouw(), Box::new(PouwV2Work::new(PouwBackend::new().unwrap()))).unwrap();
     let p = ConsensusParams::devnet_pouw();
-    let payee = SpendPolicy::MlDsa87(Keypair::from_seed(&[7; 32]).public_key().clone()).address();
+    let payee = SpendPolicy::MlDsa65(Keypair::from_seed(&[7; 32]).public_key().clone()).address();
     let vote = VoteKeypair::from_seed(&[8; 32]).public_key().clone();
     let parent = c.tip().unwrap().1.last_mined;
     (1..=2)
