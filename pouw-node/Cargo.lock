@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-chain"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-consensus",
  "bombyx-crypto",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-channel"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "bombyx-crypto",
@@ -368,17 +368,18 @@ dependencies = [
 
 [[package]]
 name = "bombyx-consensus"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-crypto",
  "bombyx-primitives",
  "bombyx-tx",
+ "bombyx-vm",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bombyx-crypto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-primitives",
  "getrandom 0.4.3",
@@ -408,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-net"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-chain",
  "bombyx-channel",
@@ -423,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-orders"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-crypto",
  "bombyx-primitives",
@@ -433,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-pool"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "bombyx-channel",
@@ -454,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-pouw"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-consensus",
  "bombyx-primitives",
@@ -483,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-primitives"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "primitive-types 0.14.0",
  "sha2 0.11.3",
@@ -492,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-prover"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-consensus",
  "bombyx-crypto",
@@ -508,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-tx"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-crypto",
  "bombyx-primitives",
@@ -517,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-vm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bombyx-crypto",
  "bombyx-primitives",
@@ -529,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "bombyx-wallet"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -553,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "bombyxd"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
