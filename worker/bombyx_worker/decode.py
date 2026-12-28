@@ -27,7 +27,7 @@ def constrain(logits: torch.Tensor, matcher) -> torch.Tensor:
 
 
 @torch.inference_mode()
-def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int], detok, grammars=None) -> list[tuple[str, str]]:
+def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int], detok, grammars=None, log=None) -> list[tuple[str, str]]:
     gens = [torch.Generator().manual_seed(r.seed % 2**63) for r in reqs]
     if grammars is None:
         matchers = [None] * len(reqs)
@@ -41,15 +41,18 @@ def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int
     ids, mask, cache = input_ids, attention_mask, None
     pos = (mask.cumsum(-1) - 1).clamp(min=0)
     while True:
+        if log is not None:
+            log.set_phase("prefill" if cache is None else "decode")
         out = model(
             input_ids=ids, attention_mask=mask, position_ids=pos, cache=cache, use_cache=True, logits_to_keep=1
         )
         cache = out.cache
+        last = out.logits[:, -1].cpu()
         step = [filler] * len(reqs)
         for i, req in enumerate(reqs):
             if done[i] is not None:
                 continue
-            logits = out.logits[i, -1]
+            logits = last[i]
             if matchers[i] is not None:
                 logits = constrain(logits, matchers[i])
             t = pick(logits, req, gens[i])
@@ -67,6 +70,6 @@ def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int
                 done[i] = (detok(tokens[i]), "length")
         if all(d is not None for d in done):
             return done
-        ids = torch.tensor(step).unsqueeze(1)
+        ids = torch.tensor(step, device=mask.device).unsqueeze(1)
         mask = torch.cat([mask, mask.new_ones(len(reqs), 1)], dim=1)
         pos = pos[:, -1:] + 1

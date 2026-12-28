@@ -7,10 +7,11 @@ license = "Apache-2.0"
 publish = false
 
 [workspace]
-members = ["py", "metal"]
+members = ["py", "metal", "cuda"]
 
 [features]
 metal = ["dep:bombyx-metal"]
+cuda = ["dep:bombyx-cuda"]
 
 [[bin]]
 name = "bombyxd-pouw"
@@ -39,6 +40,9 @@ rayon = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 bombyx-metal = { path = "metal", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bombyx-cuda = { path = "cuda", optional = true }
 
 [dev-dependencies]
 bombyx-chain = { path = "../crates/bombyx-chain" }

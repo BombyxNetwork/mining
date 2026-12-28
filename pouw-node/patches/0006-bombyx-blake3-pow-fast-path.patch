@@ -1,0 +1,180 @@
+Bombyx: Blake3 PoW fast path for the M21 outer config (applies after 0001-0005).
+Base: Pearl commit c205b5e5737f4ba5a82b37464a9b46d1860519a9 (ISC, see /pearl/LICENSE).
+Prover only: the batched Blake3 grinding reads the PoW response at squeeze element RATE - 1 (M21 rate 6)
+and also serves Blake3WideGoldilocksD4Config; plonky2 cyclic-recursion test uses NUM_HASH_OUT_ELTS.
+
+diff -ruN a/plonky2/plonky2/src/fri/prover/blake3_pow.rs b/plonky2/plonky2/src/fri/prover/blake3_pow.rs
+--- a/plonky2/plonky2/src/fri/prover/blake3_pow.rs	2026-12-27 19:05:56
++++ b/plonky2/plonky2/src/fri/prover/blake3_pow.rs	2026-12-27 19:05:56
+@@ -82,6 +82,7 @@
+ }
+ 
+ /// PoW decisions for the consecutive nonces `first..first + LANES`.
++/// The response is squeeze element `RATE - 1` (Bombyx M21: 5, Pearl: 7).
+ /// Require `bits` leading zeroes; replay original XOF sampling for exceptional lanes.
+ /// Goldilocks words with high halves below u32::MAX are always canonical.
+ #[inline]
+@@ -92,6 +93,7 @@
+     first: u64,
+     bits: u32,
+ ) -> [bool; LANES] {
++    let r = P::RATE - 1;
+     let mut fallback = [false; LANES];
+     for i in 0..8 {
+         for lane in 0..LANES {
+@@ -103,11 +105,11 @@
+             let mut replay = state;
+             replay.set_elt(F::from_canonical_u64(first + lane as u64), pos);
+             replay.permute_n::<8>();
+-            replay.squeeze()[7].to_canonical_u64().leading_zeros() >= bits
++            replay.squeeze()[r].to_canonical_u64().leading_zeros() >= bits
+         } else if bits <= 32 {
+-            output[15][lane].leading_zeros() >= bits
++            output[2 * r + 1][lane].leading_zeros() >= bits
+         } else {
+-            output[15][lane] == 0 && output[14][lane].leading_zeros() >= bits - 32
++            output[2 * r + 1][lane] == 0 && output[2 * r][lane].leading_zeros() >= bits - 32
+         }
+     })
+ }
+@@ -120,6 +122,7 @@
+     pos: usize,
+     bits: u32,
+ ) -> Option<u64> {
++    debug_assert!(P::WIDTH == 12 && P::RATE <= 8 && pos < 8);
+     let input = core::array::from_fn(|i| {
+         (state.as_ref()[i / 2].to_canonical_u64() >> (32 * (i % 2))) as u32
+     });
+@@ -153,6 +156,8 @@
+     use crate::field::types::{Field, Field64, PrimeField64};
+     use crate::hash::blake3_perm::Blake3Permutation;
+ 
++    const R: usize = <Blake3Permutation<F> as PlonkyPermutation<F>>::RATE - 1;
++
+     fn fields() -> [F; 12] {
+         let values = [0, 1, F::ORDER, u64::MAX, 0x123456789abcdef0];
+         core::array::from_fn(|i| F(values[i % values.len()]))
+@@ -214,8 +219,8 @@
+                         let mut replay = state;
+                         replay.set_elt(F::from_canonical_u64(first + lane as u64), pos);
+                         replay.permute_n::<8>();
+-                        replay.squeeze()[7].to_canonical_u64()
+-                    } else if word == 7 {
++                        replay.squeeze()[R].to_canonical_u64()
++                    } else if word == R {
+                         raw[lane]
+                     } else {
+                         0
+@@ -235,20 +240,25 @@
+     fn witnesses_replay_at_low_and_high_difficulties() {
+         use crate::iop::challenger::Challenger;
+         use crate::plonk::config::{
+-            Blake3GoldilocksConfig, GenericConfig, PoseidonGoldilocksConfig,
++            Blake3GoldilocksConfig, Blake3WideGoldilocksD4Config, GenericConfig,
++            PoseidonGoldilocksConfig,
+         };
+-        fn check<C: GenericConfig<2, F = F>>(pos: usize, bits: u32) {
++        fn check<C: GenericConfig<D, F = F>, const D: usize>(pos: usize, bits: u32)
++        where
++            F: crate::field::extension::Extendable<D>,
++        {
+             let mut challenger = Challenger::new();
+             challenger.observe_elements(&fields()[..pos]);
+             let mut replay = challenger.clone();
+-            let nonce = crate::fri::prover::proof_of_work::<F, C, 2>(&mut challenger, bits);
++            let nonce = crate::fri::prover::proof_of_work::<F, C, D>(&mut challenger, bits);
+             replay.observe_element(nonce);
+             assert!(replay.get_challenge().to_canonical_u64().leading_zeros() >= bits);
+         }
+-        for pos in 0..8 {
+-            check::<PoseidonGoldilocksConfig>(pos, 4);
++        for pos in 0..6 {
++            check::<PoseidonGoldilocksConfig, 2>(pos, 4);
+             for bits in [0, 1, 4, 16, 17, 18, 19, 20] {
+-                check::<Blake3GoldilocksConfig>(pos, bits);
++                check::<Blake3GoldilocksConfig, 2>(pos, bits);
++                check::<Blake3WideGoldilocksD4Config, 4>(pos, bits);
+             }
+         }
+     }
+diff -ruN a/plonky2/plonky2/src/fri/prover.rs b/plonky2/plonky2/src/fri/prover.rs
+--- a/plonky2/plonky2/src/fri/prover.rs	2026-12-27 19:05:56
++++ b/plonky2/plonky2/src/fri/prover.rs	2026-12-27 19:05:56
+@@ -16,7 +16,10 @@
+ use crate::hash::hashing::PlonkyPermutation;
+ use crate::hash::merkle_tree::MerkleTree;
+ use crate::iop::challenger::Challenger;
+-use crate::plonk::config::{Blake3GoldilocksConfig, Blake3x32GoldilocksD4Config, GenericConfig, Hasher};
++use crate::plonk::config::{
++    Blake3GoldilocksConfig, Blake3WideGoldilocksD4Config, Blake3x32GoldilocksD4Config,
++    GenericConfig, Hasher,
++};
+ use crate::plonk::plonk_common::reduce_with_powers;
+ use crate::timed;
+ use crate::util::fft_par::coset_fft_par;
+@@ -204,12 +207,13 @@
+     let witness_input_pos = challenger.input_buffer.len();
+     duplex_intermediate_state.set_from_iter(challenger.input_buffer.clone(), 0);
+ 
+-    // Assert RATE=8 since permute_n::<8>() is hardcoded below
+-    debug_assert_eq!(<C::Hasher as Hasher<F>>::Permutation::RATE, 8);
++    // permute_n::<8>() below fills the whole rate (Bombyx M21: rate 6).
++    debug_assert!(<C::Hasher as Hasher<F>>::Permutation::RATE <= 8);
+ 
+-    // Both Blake3 configs share Blake3Permutation as the challenger, which is all the fast path uses.
++    // All Blake3 configs share Blake3Permutation as the challenger, which is all the fast path uses.
+     let pow_witness = if TypeId::of::<C>() == TypeId::of::<Blake3GoldilocksConfig>()
+         || TypeId::of::<C>() == TypeId::of::<Blake3x32GoldilocksD4Config>()
++        || TypeId::of::<C>() == TypeId::of::<Blake3WideGoldilocksD4Config>()
+     {
+         blake3_pow::find_witness::<F, _>(
+             duplex_intermediate_state,
+diff -ruN a/plonky2/plonky2/src/recursion/cyclic_recursion.rs b/plonky2/plonky2/src/recursion/cyclic_recursion.rs
+--- a/plonky2/plonky2/src/recursion/cyclic_recursion.rs	2026-12-27 19:05:56
++++ b/plonky2/plonky2/src/recursion/cyclic_recursion.rs	2026-12-27 19:05:56
+@@ -207,7 +207,7 @@
+     use crate::field::extension::Extendable;
+     use crate::field::types::{Field, PrimeField64};
+     use crate::gates::noop::NoopGate;
+-    use crate::hash::hash_types::{HashOutTarget, RichField};
++    use crate::hash::hash_types::{HashOutTarget, RichField, NUM_HASH_OUT_ELTS as N};
+     use crate::hash::hashing::hash_n_to_hash_no_pad;
+     use crate::hash::poseidon::{PoseidonHash, PoseidonPermutation};
+     use crate::iop::witness::{PartialWitness, WitnessWrite};
+@@ -283,9 +283,9 @@
+         // Unpack inner proof's public inputs.
+         let inner_cyclic_proof_with_pis = builder.add_virtual_proof_with_pis(&common_data);
+         let inner_cyclic_pis = &inner_cyclic_proof_with_pis.public_inputs;
+-        let inner_cyclic_initial_hash = HashOutTarget::try_from(&inner_cyclic_pis[0..4]).unwrap();
+-        let inner_cyclic_latest_hash = HashOutTarget::try_from(&inner_cyclic_pis[4..8]).unwrap();
+-        let inner_cyclic_counter = inner_cyclic_pis[8];
++        let inner_cyclic_initial_hash = HashOutTarget::try_from(&inner_cyclic_pis[0..N]).unwrap();
++        let inner_cyclic_latest_hash = HashOutTarget::try_from(&inner_cyclic_pis[N..2 * N]).unwrap();
++        let inner_cyclic_counter = inner_cyclic_pis[2 * N];
+ 
+         // Connect our initial hash to that of our inner proof. (If there is no inner proof, the
+         // initial hash will be unconstrained, which is intentional.)
+@@ -356,10 +356,10 @@
+         )?;
+ 
+         // Verify that the proof correctly computes a repeated hash.
+-        let initial_hash = &proof.public_inputs[..4];
+-        let hash = &proof.public_inputs[4..8];
+-        let counter = proof.public_inputs[8];
+-        let expected_hash: [F; 4] = iterate_poseidon(
++        let initial_hash = &proof.public_inputs[..N];
++        let hash = &proof.public_inputs[N..2 * N];
++        let counter = proof.public_inputs[2 * N];
++        let expected_hash: [F; N] = iterate_poseidon(
+             initial_hash.try_into().unwrap(),
+             counter.to_canonical_u64() as usize,
+         );
+@@ -368,7 +368,7 @@
+         cyclic_circuit_data.verify(proof)
+     }
+ 
+-    fn iterate_poseidon<F: RichField>(initial_state: [F; 4], n: usize) -> [F; 4] {
++    fn iterate_poseidon<F: RichField>(initial_state: [F; N], n: usize) -> [F; N] {
+         let mut current = initial_state;
+         for _ in 0..n {
+             current = hash_n_to_hash_no_pad::<F, PoseidonPermutation<F>>(&current).elements;

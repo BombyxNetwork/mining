@@ -11,12 +11,14 @@ crate-type = ["cdylib"]
 
 [features]
 metal = ["bombyx-pouw-node/metal"]
+cuda = ["bombyx-pouw-node/cuda"]
 
 [dependencies]
 bombyx-pouw-node = { path = ".." }
 bombyx-prover = { path = "../../crates/bombyx-prover", default-features = false }
 bombyx-consensus = { path = "../../crates/bombyx-consensus" }
 bombyx-primitives = { path = "../../crates/bombyx-primitives" }
+rayon = "1"
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py311"] }
 
 [lints.clippy]

@@ -23,11 +23,27 @@ class ReferenceBackend:
         return (a.astype(np.int64) @ bt.astype(np.int64).T).astype(np.int32)
 
 
+def cuda_gemm(native, a: torch.Tensor, w) -> torch.Tensor | None:
+    if not a.is_cuda or not hasattr(native, "plain_cuda") or a.device.index not in (None, 0):
+        return None
+    m, k = a.shape
+    if a.dtype != torch.int8 or k != w.k:
+        raise ValueError("int7 activations must be an m×k int8 tensor")
+    pad = -m % 32
+    a = torch.nn.functional.pad(a, (0, 0, 0, pad)).contiguous()
+    c = torch.empty((m, w.n), dtype=torch.int32, device=a.device)
+    native.plain_cuda(a.data_ptr(), a.shape[0], m, w, c.data_ptr())
+    return c
+
+
 class PlainBackend:
     def __init__(self):
         import bombyx_native
 
         self._native = bombyx_native
+
+    def gemm_device(self, a: torch.Tensor, w) -> torch.Tensor | None:
+        return cuda_gemm(self._native, a, w)
 
     def prepare(self, bt: np.ndarray):
         return self._native.Weights(bt, *bt.shape)
@@ -39,7 +55,15 @@ class PlainBackend:
 class MiningBackend:
 
     def __init__(self, miner):
+        import bombyx_native
+
         self.miner = miner
+        self._native = bombyx_native
+
+    def gemm_device(self, a: torch.Tensor, w) -> torch.Tensor | None:
+        if self._native.minable(a.shape[0], w.n, w.k):
+            return None
+        return cuda_gemm(self._native, a, w)
 
     def prepare(self, bt: np.ndarray):
         import bombyx_native
@@ -54,11 +78,18 @@ class GemmLog:
 
     def __init__(self):
         self.shapes: list[tuple[str, int, int, int]] = []
+        self.entries: list[tuple[str, str, int, int, int]] = []
+        self.phase: str = "prefill"
         self._lock = threading.Lock()
+
+    def set_phase(self, phase: str):
+        with self._lock:
+            self.phase = phase
 
     def add(self, name: str, m: int, n: int, k: int):
         with self._lock:
             self.shapes.append((name, m, n, k))
+            self.entries.append((self.phase, name, m, n, k))
 
 
 class Int7Linear(nn.Module):
@@ -74,10 +105,12 @@ class Int7Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shape, dtype = x.shape, x.dtype
         a_q, a_scale = quant_rows(x.reshape(-1, self.in_features))
-        a = a_q.numpy()
         if self.log is not None:
-            self.log.add(self.name, a.shape[0], self.out_features, self.in_features)
-        c = torch.from_numpy(np.array(self.backend.gemm(a, self.w), dtype=np.int32))
+            self.log.add(self.name, a_q.shape[0], self.out_features, self.in_features)
+        device = getattr(self.backend, "gemm_device", None)
+        c = device(a_q, self.w) if device is not None else None
+        if c is None:
+            c = torch.from_numpy(np.array(self.backend.gemm(a_q.cpu().numpy(), self.w), dtype=np.int32)).to(x.device)
         y = c.to(torch.float32) * a_scale * self.w_scale
         if self.bias is not None:
             y = y + self.bias.to(torch.float32)

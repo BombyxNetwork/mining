@@ -43,7 +43,7 @@ export CARGO_TARGET_DIR=$CACHE/target-native
 export RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup ${RUSTFLAGS:-}"
 cd "$SRC/chain/pouw-node"
 case "${1:-build}" in
-  test) cargo test --release --locked --features metal --test metal -- "${@:2}" ;;
+  test) cargo test --release --locked --features metal --test gpu -- "${@:2}" ;;
   clippy) cargo clippy --release --locked --workspace --all-targets --features metal -- -D warnings
           cargo clippy --release --locked --workspace --all-targets -- -D warnings ;;
   build)

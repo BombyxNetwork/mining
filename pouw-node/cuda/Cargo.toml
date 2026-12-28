@@ -1,0 +1,13 @@
+[package]
+name = "bombyx-cuda"
+description = "CUDA kernels for inference mining on NVIDIA GPUs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12040"] }
+
+[lints.clippy]
+unwrap_used = "warn"

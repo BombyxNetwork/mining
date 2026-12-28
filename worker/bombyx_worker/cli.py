@@ -12,6 +12,7 @@ import torch
 
 from . import conv
 from .decode import generate
+from .economy import summarize_gemm_economy
 from .linear import LAYOUTS, GemmLog, MiningBackend, PlainBackend, ReferenceBackend, default_layout, patch_model
 from .openai import error_line, ok_line, parse_batch
 
@@ -40,17 +41,32 @@ def build_backend(args):
             rpc_cookie=args.rpc_cookie,
             rpc_user=args.rpc_user,
             rpc_password_file=args.rpc_password_file,
+            prove_threads=args.prove_threads,
         )
     elif args.pool:
         miner = bombyx_native.Miner(
-            pool=args.pool, pool_id=args.pool_id, key=args.key, refresh_ms=args.refresh_ms, worker=args.worker, plain_shares=plain
+            pool=args.pool,
+            pool_id=args.pool_id,
+            key=args.key,
+            refresh_ms=args.refresh_ms,
+            worker=args.worker,
+            plain_shares=plain,
+            prove_threads=args.prove_threads,
         )
     else:
         raise SystemExit("mining backend needs --rpc/--payee (solo) or --pool/--key (pool)")
     return MiningBackend(miner), miner
 
 
-def load(model_dir: str, backend, layout: str, log: GemmLog):
+def pick_device(name: str) -> torch.device:
+    if name == "auto":
+        name = "cuda" if torch.cuda.is_available() else "cpu"
+    if name == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("--device cuda: torch sees no CUDA device")
+    return torch.device(name)
+
+
+def load(model_dir: str, backend, layout: str, log: GemmLog, device: torch.device):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(model_dir)
@@ -63,6 +79,7 @@ def load(model_dir: str, backend, layout: str, log: GemmLog):
     if layout == "auto":
         layout = default_layout(model.config.model_type)
     patched = patch_model(model, backend, layout, log)
+    model.to(device)
     return tok, model, patched, layout
 
 
@@ -82,7 +99,7 @@ def compile_grammars(tok, vocab_size: int, eos: set[int], reqs, lines: list) -> 
     return grammars
 
 
-def infer(tok, model, reqs, batch_lines: int) -> list[str]:
+def infer(tok, model, reqs, batch_lines: int, log: GemmLog | None = None, sort_by_length: bool = True) -> list[str]:
     def count(text: str) -> int:
         return len(tok.encode(text, add_special_tokens=False))
 
@@ -102,11 +119,13 @@ def infer(tok, model, reqs, batch_lines: int) -> list[str]:
             lines[i] = error_line(r, "context_length_exceeded", f"{len(p)} prompt tokens + {r.max_out} output tokens > {context}")
     grammars = compile_grammars(tok, model.config.vocab_size, eos, reqs, lines)
     fits = [i for i in fits if lines[i] is None]
+    if sort_by_length:
+        fits.sort(key=lambda i: (len(prompts[i]), reqs[i].max_out, i))
     for at in range(0, len(fits), batch_lines):
         group = fits[at : at + batch_lines]
-        enc = tok.pad({"input_ids": [prompts[i] for i in group]}, padding=True, return_tensors="pt")
+        enc = tok.pad({"input_ids": [prompts[i] for i in group]}, padding=True, return_tensors="pt").to(model.device)
         chosen = [grammars[i] for i in group] if any(grammars[i] for i in group) else None
-        outs = generate(model, enc["input_ids"], enc["attention_mask"], [reqs[i] for i in group], eos, detok, chosen)
+        outs = generate(model, enc["input_ids"], enc["attention_mask"], [reqs[i] for i in group], eos, detok, chosen, log=log)
         for i, (text, reason) in zip(group, outs):
             lines[i] = ok_line(reqs[i], text, reason, count)
     return lines
@@ -127,11 +146,14 @@ def run(args) -> int:
     held = hold_lock(args.hold_lock) if args.hold_lock else None
     torch.set_num_threads(args.threads)
     log = GemmLog()
+    device = pick_device(args.device)
+    if args.prove_threads is None:
+        args.prove_threads = max(1, min(8, (os.cpu_count() or 1) - 2)) if device.type == "cuda" else 0
     backend, miner = build_backend(args)
     t0 = time.time()
-    tok, model, patched, layout = load(args.model, backend, args.layout, log)
+    tok, model, patched, layout = load(args.model, backend, args.layout, log, device)
     t1 = time.time()
-    lines = infer(tok, model, reqs, args.batch_lines)
+    lines = infer(tok, model, reqs, args.batch_lines, log=log, sort_by_length=not args.no_sort_by_length)
     t2 = time.time()
     sys.stdout.buffer.write("".join(lines).encode())
     sys.stdout.buffer.flush()
@@ -142,8 +164,10 @@ def run(args) -> int:
     minable = [s for s in log.shapes if bombyx_native.minable(s[1], s[2], s[3])]
     macs = sum(m * n * k for _, m, n, k in log.shapes)
     mined_macs = sum(m * n * k for _, m, n, k in minable)
+    econ = summarize_gemm_economy(log.entries, bombyx_native.minable)
     stats = {
         "device": bombyx_native.device(),
+        "torch_device": str(device),
         "layout": layout,
         "int7_layers": len(patched),
         "load_s": round(t1 - t0, 2),
@@ -152,10 +176,11 @@ def run(args) -> int:
         "minable_gemms": len(minable),
         "int7_macs": macs,
         "minable_macs": mined_macs,
+        **econ,
     }
     if miner is not None:
         idle = miner.wait_idle(args.proof_wait_s)
-        stats.update({"proofs_drained": idle, **miner.stats()})
+        stats.update({"proofs_drained": idle, "prove_threads": args.prove_threads, **miner.stats()})
     print("WORKER_STATS " + json.dumps(stats), file=sys.stderr)
     return 0
 
@@ -202,11 +227,16 @@ def main(argv=None) -> int:
         "--max-output-tokens", type=int, help="per-request output limit; defaults to max_output_tokens of manifest.json in --model, else 1024"
     )
     r.add_argument("--batch-lines", type=int, default=16, help="maximum request lines per forward pass")
+    r.add_argument("--no-sort-by-length", action="store_true", help="disable length-sorted micro-batching")
     r.add_argument("--threads", type=int, default=8)
+    r.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help="where torch runs the non-int7 layers; int7 GEMMs use bombyx_native's device")
+    r.add_argument("--prove-threads", type=int, help="threads for proof generation; 0 uses every core; default: min(8, cores - 2) on CUDA, else 0")
     r.add_argument("--proof-wait-s", type=float, default=120.0, help="wait for queued proofs before exiting")
     args = p.parse_args(argv)
     if args.max_output_tokens is None:
         args.max_output_tokens = manifest_max_output(args.model)
+    if args.prove_threads is not None and args.prove_threads < 0:
+        p.error("--prove-threads must be at least 0")
     if args.batch_lines < 1 or args.max_output_tokens < 1:
         p.error("--batch-lines and --max-output-tokens must be at least 1")
     return run(args)

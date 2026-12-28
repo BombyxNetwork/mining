@@ -16,6 +16,11 @@ use zk_pow::v2::mine::compute_job_key;
 
 use crate::{SEED, check_rank_credit};
 
+#[cfg(all(gpu, target_os = "macos"))]
+use bombyx_metal as gpu;
+#[cfg(all(gpu, target_os = "linux"))]
+pub use bombyx_cuda as gpu;
+
 pub const RANK_SMALL: usize = 64;
 pub const RANK_LARGE: usize = 128;
 
@@ -79,7 +84,7 @@ pub struct Weights {
     k: usize,
     noise: Mutex<Option<Arc<BNoise>>>,
     #[cfg(gpu)]
-    gpu: std::sync::OnceLock<Option<bombyx_metal::Weights>>,
+    gpu: std::sync::OnceLock<Option<gpu::Weights>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,22 +93,27 @@ pub enum Backend {
     Gpu,
 }
 
+#[cfg(all(gpu, target_os = "macos"))]
+const GPU_KIND: &str = "Metal";
+#[cfg(all(gpu, target_os = "linux"))]
+const GPU_KIND: &str = "CUDA";
+
 #[cfg(gpu)]
-fn metal() -> Option<&'static bombyx_metal::Device> {
-    static DEVICE: std::sync::OnceLock<Option<bombyx_metal::Device>> = std::sync::OnceLock::new();
+fn device() -> Option<&'static gpu::Device> {
+    static DEVICE: std::sync::OnceLock<Option<gpu::Device>> = std::sync::OnceLock::new();
     DEVICE
         .get_or_init(|| {
             if std::env::var("BOMBYX_DEVICE").as_deref() == Ok("cpu") {
                 return None;
             }
-            bombyx_metal::Device::new().map_err(|e| eprintln!("[mining] Metal unavailable, using the CPU: {e}")).ok()
+            gpu::Device::new().map_err(|e| eprintln!("[mining] {GPU_KIND} unavailable, using the CPU: {e}")).ok()
         })
         .as_ref()
 }
 
 pub fn backend() -> Backend {
     #[cfg(gpu)]
-    if metal().is_some() {
+    if device().is_some() {
         return Backend::Gpu;
     }
     Backend::Cpu
@@ -111,8 +121,8 @@ pub fn backend() -> Backend {
 
 pub fn device_name() -> String {
     #[cfg(gpu)]
-    if let Some(d) = metal() {
-        return format!("metal:{}", d.name);
+    if let Some(d) = device() {
+        return format!("{}:{}", GPU_KIND.to_lowercase(), d.name);
     }
     "cpu".into()
 }
@@ -157,12 +167,17 @@ impl Weights {
     }
 
     #[cfg(gpu)]
-    fn on_gpu(&self, b: Backend) -> Option<(&'static bombyx_metal::Device, &bombyx_metal::Weights)> {
+    fn on_gpu(&self, b: Backend) -> Option<(&'static gpu::Device, &gpu::Weights)> {
         if b != Backend::Gpu {
             return None;
         }
-        let d = metal()?;
+        let d = device()?;
         self.gpu.get_or_init(|| d.weights(&self.bt, self.n, self.k).ok()).as_ref().map(|w| (d, w))
+    }
+
+    #[cfg(all(gpu, target_os = "linux"))]
+    pub fn cuda(&self) -> Option<(&'static gpu::Device, &gpu::Weights)> {
+        self.on_gpu(Backend::Gpu)
     }
 
     pub fn uses_gpu(&self) -> bool {
@@ -203,7 +218,7 @@ fn check_a(a: &[i8], m: usize, k: usize) -> Result<()> {
 
 const COL_BLOCK: usize = 16;
 
-pub const GPU_PLAIN_MIN_M: usize = 32;
+pub const GPU_PLAIN_MIN_M: usize = if cfg!(target_os = "linux") { 1 } else { 32 };
 
 fn plain_backend(b: Backend, m: usize) -> Backend {
     if m < GPU_PLAIN_MIN_M { Backend::Cpu } else { b }

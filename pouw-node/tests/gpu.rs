@@ -49,7 +49,7 @@ fn same(cpu: &GemmOutcome, gpu: &GemmOutcome, what: &str) {
 }
 
 #[test]
-fn metal_mining_matches_cpu() {
+fn gpu_mining_matches_cpu() {
     let jobs = jobs();
     let (mut hits, mut misses) = (0, 0);
     for (i, (m, n, k)) in [(74, 74, 1024), (75, 79, 1088), (128, 128, 2048), (76, 130, 2112), (200, 2048, 2048), (96, 2048, 6144), (128, 6144, 2048)]
@@ -74,7 +74,7 @@ fn metal_mining_matches_cpu() {
 }
 
 #[test]
-fn metal_extremes_match_cpu() {
+fn gpu_extremes_match_cpu() {
     let job = jobs()[1];
     for (m, n, k, v) in [(74, 74, 65536, -64i8), (80, 96, 1024, 63)] {
         let w = Weights::new(vec![v; n * k], n, k).unwrap();
@@ -85,7 +85,7 @@ fn metal_extremes_match_cpu() {
 }
 
 #[test]
-fn metal_plain_matches_cpu() {
+fn gpu_plain_matches_cpu() {
     let job = jobs()[0];
     for (n, k) in [(2048, 2048), (6144, 2048), (2048, 6144), (77, 1088)] {
         let w = Weights::new(int7(n * k, n as u64), n, k).unwrap();
@@ -105,7 +105,7 @@ fn metal_plain_matches_cpu() {
 
 #[test]
 #[ignore = "timing; run with --ignored --nocapture"]
-fn metal_speed() {
+fn gpu_speed() {
     let job = jobs()[0];
     let time = |f: &dyn Fn()| {
         f();
@@ -129,4 +129,61 @@ fn metal_speed() {
             println!("SPEED {n}x{k} m={m:<4} plain cpu {pc:7.2} ms gpu {pg:7.2} ms | mine cpu {mc:7.2} ms gpu {mg:7.2} ms");
         }
     }
+}
+
+#[test]
+#[ignore = "cross-checks mobile/ios/bench plain share fixture against Pearl PlainBackend"]
+fn ios_plain_share_fixture_passes_pearl() {
+    use bombyx_consensus::{Header, WorkVerifier};
+    use bombyx_primitives::U256;
+    use bombyx_pouw::PUBLIC_DATA_LEN;
+    use bombyx_pouw::plain::{prove_plain_share, verify_plain_share};
+    use bombyx_pouw_node::plain::PlainBackend;
+    use bombyx_tx::codec::Reader;
+
+    let raw = std::fs::read("/tmp/bombyx-ios-plain-fixture.bin").unwrap();
+    let plain_backend = PlainBackend::new();
+    let verifier = PouwV2Work::new(PouwBackend::new().unwrap());
+    let mut at = 0usize;
+    let mut count = 0usize;
+    while at < raw.len() {
+        let mut rd = Reader::new(&raw[at..at + bombyx_consensus::HEADER_LEN]);
+        let h = Header::read(&mut rd).unwrap();
+        rd.finish().unwrap();
+        at += bombyx_consensus::HEADER_LEN;
+        let share_target = U256::from_big_endian(&raw[at..at + 32]);
+        at += 32;
+        let expected_pd: [u8; PUBLIC_DATA_LEN] = raw[at..at + PUBLIC_DATA_LEN].try_into().unwrap();
+        at += PUBLIC_DATA_LEN;
+        let proof_len = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        let proof = &raw[at..at + proof_len];
+        at += proof_len;
+
+        let verdict = verify_plain_share(&plain_backend, &h, proof, share_target).unwrap();
+        assert_eq!(verdict.public_data, expected_pd, "case {count}: public_data mismatch");
+
+        let mut bad_stmt = h;
+        bad_stmt.statement_commitment.0[0] ^= 1;
+        assert!(verify_plain_share(&plain_backend, &bad_stmt, proof, share_target).is_err());
+
+        let mut bad_hdr = h;
+        bad_hdr.timestamp += 1;
+        assert!(verify_plain_share(&plain_backend, &bad_hdr, proof, share_target).is_err());
+
+        let mut bad_leaf = proof.to_vec();
+        bad_leaf[22] ^= 1;
+        assert!(verify_plain_share(&plain_backend, &h, &bad_leaf, share_target).is_err());
+
+        let mut bad_sib = proof.to_vec();
+        *bad_sib.last_mut().unwrap() ^= 1;
+        assert!(verify_plain_share(&plain_backend, &h, &bad_sib, share_target).is_err());
+
+        if count == 0 {
+            let zk_cert = prove_plain_share(&plain_backend, &h, &verdict).unwrap();
+            verifier.verify_share(&h, &zk_cert, share_target).unwrap();
+        }
+        count += 1;
+    }
+    assert_eq!(count, 2);
 }

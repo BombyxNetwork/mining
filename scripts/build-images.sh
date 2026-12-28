@@ -2,7 +2,7 @@
 set -euo pipefail
 source "$(dirname "$0")/image-tag.sh"
 WHAT=${1:-all}
-case "$WHAT" in pouw | worker | miner | all) ;; *) echo "usage: $0 [pouw|worker|miner|all]" >&2; exit 2 ;; esac
+case "$WHAT" in pouw | worker | worker-cuda | miner | all) ;; *) echo "usage: $0 [pouw|worker|worker-cuda|miner|all]" >&2; exit 2 ;; esac
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -36,6 +36,11 @@ if [ "$WHAT" = worker ] || [ "$WHAT" = all ]; then
   require_image "bombyx-pouw-node:$POUW_TAG"
   build worker.log --build-arg "BASE=bombyx-pouw-node:$POUW_TAG" -t "bombyx-worker:$WORKER_TAG" "$T/worker"
   BUILT+=("bombyx-worker:$WORKER_TAG")
+fi
+if [ "$WHAT" = worker-cuda ]; then
+  require_image "bombyx-pouw-node:$POUW_TAG"
+  build worker-cuda.log --build-arg "BASE=bombyx-pouw-node:$POUW_TAG" -t "bombyx-worker:$WORKER_TAG-cuda" -f "$T/worker/cuda.Dockerfile" "$T/worker"
+  BUILT+=("bombyx-worker:$WORKER_TAG-cuda")
 fi
 if [ "$WHAT" = miner ] || [ "$WHAT" = all ]; then
   require_image "bombyx-pouw-node:$POUW_TAG"

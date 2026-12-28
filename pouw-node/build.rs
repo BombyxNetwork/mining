@@ -1,6 +1,8 @@
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(gpu)");
-    if std::env::var_os("CARGO_FEATURE_METAL").is_some() && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let on = |feature: &str| std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some();
+    if (on("METAL") && os == "macos") || (on("CUDA") && os == "linux") {
         println!("cargo::rustc-cfg=gpu");
     }
 }

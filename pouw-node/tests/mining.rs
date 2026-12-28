@@ -371,3 +371,32 @@ fn plain_gemm_equals_naive_on_every_shape() {
     assert!(plain_gemm(&[-65; 4], &ws, 1).is_err());
     assert!(plain_gemm(&[], &ws, 0).is_err());
 }
+
+#[test]
+#[ignore = "timing; requires the upstream proof library and embedding cache; runs only inside Docker"]
+fn proof_speed() {
+    let c = chain();
+    let prover = PouwProver::new();
+    let parent = genesis_m(&c);
+    let runs: usize = std::env::var("PROOF_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+    for (h, (m, n, k)) in [(1u64, (128usize, 128usize, 2048usize)), (2, (128, 128, 6144))] {
+        let b = template(&c, &parent, h);
+        let j = job_for(&b.header, b.header.target).unwrap();
+        let (a, bt) = (int7(m * k, h * 7), int7(n * k, h * 7 + 1));
+        let out = mine_gemm(&j, &a, &w(&bt, n, k), m, 1).unwrap();
+        let hit = out.hits.first().expect("devnet start target is saturated: tiles must hit");
+        let mut header = b.header;
+        prover.prove_plain(&mut header, hit).unwrap();
+        let mut secs: Vec<f64> = (0..runs)
+            .map(|_| {
+                let mut header = b.header;
+                let t = Instant::now();
+                prover.prove_plain(&mut header, hit).unwrap();
+                t.elapsed().as_secs_f64()
+            })
+            .collect();
+        secs.sort_by(f64::total_cmp);
+        let at = |q: usize| secs[(secs.len() * q / 100).min(secs.len() - 1)];
+        println!("PROOF k={k} runs={runs} p50={:.2} p95={:.2} max={:.2} min={:.2}", at(50), at(95), secs[secs.len() - 1], secs[0]);
+    }
+}

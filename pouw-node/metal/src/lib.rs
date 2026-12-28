@@ -1,16 +1,19 @@
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "ios"))]
 
 use std::ffi::c_void;
 use std::mem::{size_of, size_of_val};
 use std::ptr::NonNull;
 
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::sel;
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::*;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {}
+
+pub mod infer;
 
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -39,6 +42,8 @@ pub struct Device {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     gemm: Pipeline,
+    gemv: Pipeline,
+    matvec_f16: Pipeline,
     fold: Pipeline,
     chunks: Pipeline,
     parents: Pipeline,
@@ -56,15 +61,59 @@ unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
 pub struct Weights {
-    bt: Buffer,
-    n: usize,
-    k: usize,
+    pub(crate) bt: Buffer,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
     pn: usize,
 }
 
 // SAFETY: the buffer is written once in `Device::weights` and only read by the GPU afterwards.
 unsafe impl Send for Weights {}
 unsafe impl Sync for Weights {}
+
+impl Weights {
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    pub fn as_i8_slice(&self) -> &[i8] {
+        // SAFETY: shared buffer holds at least n*k i8 elements and is immutable after creation.
+        unsafe { std::slice::from_raw_parts(self.bt.contents().as_ptr().cast::<i8>(), self.n * self.k) }
+    }
+}
+
+pub struct HalfMatrix {
+    pub(crate) buf: Buffer,
+    n: usize,
+    k: usize,
+}
+
+// SAFETY: the buffer is written once in `Device::half_matrix` and only read afterwards.
+unsafe impl Send for HalfMatrix {}
+unsafe impl Sync for HalfMatrix {}
+
+impl HalfMatrix {
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    pub fn row_bits(&self, row: usize) -> Option<&[u16]> {
+        if row >= self.n {
+            return None;
+        }
+        // SAFETY: shared buffer holds n*k u16 (IEEE-754 binary16) elements and is immutable after creation.
+        let all = unsafe { std::slice::from_raw_parts(self.buf.contents().as_ptr().cast::<u16>(), self.n * self.k) };
+        Some(&all[row * self.k..(row + 1) * self.k])
+    }
+}
 
 pub struct Mined {
     pub c: Vec<i32>,
@@ -108,7 +157,13 @@ impl Device {
             let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
             let queue = device.newCommandQueue().ok_or("cannot create a Metal command queue")?;
             let options = MTLCompileOptions::new();
-            options.setMathMode(MTLMathMode::Safe);
+            // `mathMode` exists from macOS 15 / iOS 18; older systems (e.g. iOS 17) only have the equivalent `fastMathEnabled = NO`.
+            if options.respondsToSelector(sel!(setMathMode:)) {
+                options.setMathMode(MTLMathMode::Safe);
+            } else {
+                #[allow(deprecated)]
+                options.setFastMathEnabled(false);
+            }
             let gemm = device
                 .newLibraryWithSource_options_error(&NSString::from_str(include_str!("gemm.metal")), Some(&options))
                 .map_err(|e| format!("Metal compilation: {e}"))?;
@@ -125,7 +180,9 @@ impl Device {
             };
             Ok(Self {
                 name: device.name().to_string(),
-                gemm: pipeline(&gemm, "alu_gemm", 128)?,
+                gemm: pipeline(&gemm, "mma_gemm_i8", 128)?,
+                gemv: pipeline(&gemm, "gemv_i8", 128)?,
+                matvec_f16: pipeline(&gemm, "matvec_f16", 128)?,
                 fold: pipeline(&gemm, "fold_jackpots", 256)?,
                 chunks: pipeline(&mining, "chunks", 64)?,
                 parents: pipeline(&mining, "parents", 64)?,
@@ -134,7 +191,7 @@ impl Device {
                 shuffle: pipeline(&mining, "shuffle_noise", 64)?,
                 add: pipeline(&mining, "add_noise", 64)?,
                 sums: pipeline(&mining, "group_sums", 64)?,
-                remove: pipeline(&mining, "remove_noise", 64)?,
+                remove: pipeline(&gemm, "remove_noise_mma", 128)?,
                 score: pipeline(&mining, "score_tiles", 64)?,
                 queue,
                 device,
@@ -247,8 +304,81 @@ impl Device {
         Ok(current)
     }
 
+    pub fn half_matrix(&self, f16_bytes: &[u8], n: usize, k: usize) -> Result<HalfMatrix> {
+        if n == 0 || k == 0 || !k.is_multiple_of(4) {
+            return Err("unsupported half matrix shape".into());
+        }
+        let expected = len(n, k)?.checked_mul(2).ok_or_else(|| "half matrix size overflow".to_string())?;
+        if f16_bytes.len() != expected {
+            return Err("half matrix byte length mismatch".into());
+        }
+        autoreleasepool(|_| Ok(HalfMatrix { buf: self.upload(f16_bytes, expected)?, n, k }))
+    }
+
+    pub fn matvec_f16(&self, x: &[f32], w: &HalfMatrix) -> Result<Vec<f32>> {
+        if x.len() != w.k {
+            return Err("matvec_f16 input length mismatch".into());
+        }
+        autoreleasepool(|_| {
+            let xb = self.upload(x, 0)?;
+            let out = self.allocate(w.n * 4)?;
+            let shape: [u32; 2] = [w.n as u32, w.k as u32];
+            let cmd = self.command()?;
+            let enc = cmd.computeCommandEncoder().ok_or("cannot create matvec_f16 encoder")?;
+            enc.setComputePipelineState(&self.matvec_f16);
+            // SAFETY: buffer order and shape layout match matvec_f16 in gemm.metal; command retains each buffer.
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(&xb), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(&w.buf), 0, 1);
+                enc.setBuffer_offset_atIndex(Some(&out), 0, 2);
+                enc.setBytes_length_atIndex(NonNull::from(&shape).cast::<c_void>(), size_of_val(&shape), 3);
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(grid(w.n.div_ceil(4), 1), grid(128, 1));
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            check(&cmd)?;
+            Ok(read(&out, w.n))
+        })
+    }
+
     pub fn plain(&self, a: &[i8], m: usize, w: &Weights) -> Result<Vec<i32>> {
         autoreleasepool(|_| {
+            if m == 1 {
+                if a.len() != w.k || !int7(a) {
+                    return Err("activations must be 1×k int7".into());
+                }
+                let ab = self.upload(a, 0)?;
+                let c = self.allocate(w.n * 4)?;
+                let p = Params {
+                    m: 1,
+                    n: w.n as u32,
+                    k: w.k as u32,
+                    r: 64,
+                    pm: 32,
+                    pn: w.pn as u32,
+                    nct: 0,
+                    tiles: 0,
+                    chunks: 0,
+                    transcript: 0,
+                };
+                let cmd = self.command()?;
+                let enc = cmd.computeCommandEncoder().ok_or("cannot create gemv encoder")?;
+                enc.setComputePipelineState(&self.gemv);
+                // SAFETY: buffer order and Params layout match gemv_i8 in gemm.metal; command retains each buffer.
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&ab), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(&w.bt), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(&c), 0, 2);
+                    enc.setBytes_length_atIndex(NonNull::from(&p).cast::<c_void>(), size_of_val(&p), 7);
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(grid(w.n.div_ceil(4), 1), grid(128, 1));
+                enc.endEncoding();
+                cmd.commit();
+                cmd.waitUntilCompleted();
+                check(&cmd)?;
+                return Ok(read(&c, w.n));
+            }
             let (pm, a) = self.activations(a, m, w.k)?;
             let c = self.allocate(len(m, w.n)? * 4)?;
             let unused = self.allocate(4)?;
@@ -285,6 +415,50 @@ impl Device {
         row_tiles: &[Vec<usize>],
         col_tiles: &[Vec<usize>],
     ) -> Result<Mined> {
+        self.mine_impl(key, bound, a, m, w, r, row_tiles, col_tiles, false).map(|(o, _)| o)
+    }
+
+    /// Same work as `mine`, but each stage runs in its own command buffer and its GPU time (seconds)
+    /// is returned: [roots + seed + noise, transcript GEMM + fold, group sums, remove noise, score].
+    /// Benchmarking only; outputs are identical to `mine`.
+    #[cfg(feature = "profile")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mine_profiled(
+        &self,
+        key: &[u8; 32],
+        bound: &[u8; 32],
+        a: &[i8],
+        m: usize,
+        w: &Weights,
+        r: usize,
+        row_tiles: &[Vec<usize>],
+        col_tiles: &[Vec<usize>],
+    ) -> Result<(Mined, Vec<f64>)> {
+        self.mine_impl(key, bound, a, m, w, r, row_tiles, col_tiles, true)
+    }
+
+    /// Commits `cmd`, records its GPU time and returns a fresh command buffer on the same (serial) queue.
+    fn cut(&self, cmd: Retained<Command>, stages: &mut Vec<f64>) -> Result<Retained<Command>> {
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        check(&cmd)?;
+        stages.push(cmd.GPUEndTime() - cmd.GPUStartTime());
+        self.command()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mine_impl(
+        &self,
+        key: &[u8; 32],
+        bound: &[u8; 32],
+        a: &[i8],
+        m: usize,
+        w: &Weights,
+        r: usize,
+        row_tiles: &[Vec<usize>],
+        col_tiles: &[Vec<usize>],
+        split: bool,
+    ) -> Result<(Mined, Vec<f64>)> {
         let (n, k) = (w.n, w.k);
         let tiles = len(row_tiles.len(), col_tiles.len())?;
         if tiles == 0 || !(r == 64 || r == 128) || k < 16 * r {
@@ -334,7 +508,8 @@ impl Device {
             let sums_a = self.allocate(len(m, r)? * 4)?;
             let sums_b = self.allocate(len(n, r)? * 4)?;
 
-            let cmd = self.command()?;
+            let mut stages = Vec::new();
+            let mut cmd = self.command()?;
             let ra = self.root(&cmd, &a, &key, len(m, k)? as u32)?;
             let rb = self.root(&cmd, &w.bt, &key, len(n, k)? as u32)?;
             self.dispatch(&cmd, &self.derive, &[&ra, &rb, &key, &seeds], [m32, n32, 0, 0], 1)?;
@@ -352,20 +527,50 @@ impl Device {
             };
             let (al, inv_a) = noise(0, m32, &a, &ah)?;
             let (br, inv_b) = noise(1, n32, &w.bt, &bth)?;
+            if split {
+                cmd = self.cut(cmd, &mut stages)?;
+            }
             self.encode_gemm(&cmd, p, [&ah, &bth, &raw, &x, &rows, &cols, &jp])?;
+            if split {
+                cmd = self.cut(cmd, &mut stages)?;
+            }
             self.dispatch(&cmd, &self.sums, &[&a, &inv_b, &sums_a], [m32 * r32, k32, r32, 0], m32 * r32)?;
             self.dispatch(&cmd, &self.sums, &[&bth, &inv_a, &sums_b], [n32 * r32, k32, r32, 0], n32 * r32)?;
-            self.dispatch(&cmd, &self.remove, &[&raw, &sums_a, &sums_b, &al, &br, &c], [m32 * n32, n32, r32, 0], m32 * n32)?;
+            if split {
+                cmd = self.cut(cmd, &mut stages)?;
+            }
+            // remove_noise_mma: 32x32 output tiles (128 threads / 4 simdgroups), compiled with Safe math mode.
+            let enc = cmd.computeCommandEncoder().ok_or("cannot create a remove_noise encoder")?;
+            enc.setComputePipelineState(&self.remove);
+            let rp: [u32; 4] = [m32, n32, r32, 0];
+            // SAFETY: buffer order and the 16-byte constant match remove_noise_mma in gemm.metal.
+            unsafe {
+                for (i, b) in [&raw, &sums_a, &sums_b, &al, &br, &c].iter().enumerate() {
+                    enc.setBuffer_offset_atIndex(Some(b), 0, i);
+                }
+                enc.setBytes_length_atIndex(NonNull::from(&rp).cast::<c_void>(), size_of_val(&rp), 8);
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(grid(w.pn / 32, pm / 32), grid(128, 1));
+            enc.endEncoding();
+            if split {
+                cmd = self.cut(cmd, &mut stages)?;
+            }
             self.dispatch(&cmd, &self.score, &[&jp, &seeds, &bound, &hashes, &hits], [t32, 0, 0, 0], t32)?;
             cmd.commit();
             cmd.waitUntilCompleted();
             check(&cmd)?;
-            Ok(Mined {
-                c: read(&c, m * n),
-                jackpots: read(&jp, tiles),
-                hashes: read(&hashes, tiles),
-                hits: read::<u8>(&hits, tiles).into_iter().map(|h| h != 0).collect(),
-            })
+            if split {
+                stages.push(cmd.GPUEndTime() - cmd.GPUStartTime());
+            }
+            Ok((
+                Mined {
+                    c: read(&c, m * n),
+                    jackpots: read(&jp, tiles),
+                    hashes: read(&hashes, tiles),
+                    hits: read::<u8>(&hits, tiles).into_iter().map(|h| h != 0).collect(),
+                },
+                stages,
+            ))
         })
     }
 }

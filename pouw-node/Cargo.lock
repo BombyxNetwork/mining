@@ -388,6 +388,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombyx-cuda"
+version = "0.1.0"
+dependencies = [
+ "cudarc",
+]
+
+[[package]]
 name = "bombyx-metal"
 version = "0.1.0"
 dependencies = [
@@ -405,6 +412,7 @@ dependencies = [
  "bombyx-primitives",
  "bombyx-prover",
  "pyo3",
+ "rayon",
 ]
 
 [[package]]
@@ -469,6 +477,7 @@ dependencies = [
  "bombyx-chain",
  "bombyx-consensus",
  "bombyx-crypto",
+ "bombyx-cuda",
  "bombyx-metal",
  "bombyx-pool",
  "bombyx-pouw",
@@ -868,6 +877,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
 dependencies = [
  "cmov",
+]
+
+[[package]]
+name = "cudarc"
+version = "0.19.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
+dependencies = [
+ "libloading",
 ]
 
 [[package]]
@@ -1521,6 +1539,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
 
 [[package]]
 name = "libm"

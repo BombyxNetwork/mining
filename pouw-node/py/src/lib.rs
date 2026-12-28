@@ -143,7 +143,7 @@ impl Inner {
         Ok(out.c)
     }
 
-    fn prove_loop(self: Arc<Self>, rx: Receiver<HitWork>) {
+    fn prove_loop(self: Arc<Self>, rx: Receiver<HitWork>, pool: Option<rayon::ThreadPool>) {
         let prover = PouwProver::new();
         while let Ok(HitWork { template, plain }) = rx.recv() {
             if self.superseded(&template, !self.solo && !self.plain) {
@@ -153,7 +153,11 @@ impl Inner {
             }
             let mut h: Header = template.header;
             let t = Instant::now();
-            let r = if self.plain { seal_plain(&mut h, &plain) } else { prover.prove_plain(&mut h, &plain) };
+            let mut prove = || if self.plain { seal_plain(&mut h, &plain) } else { prover.prove_plain(&mut h, &plain) };
+            let r = match &pool {
+                Some(p) => p.install(prove),
+                None => prove(),
+            };
             let secs = t.elapsed().as_secs_f64();
             match r {
                 Err(e) => {
@@ -246,7 +250,7 @@ struct Miner {
 #[pymethods]
 impl Miner {
     #[new]
-    #[pyo3(signature = (rpc=None, payee=None, pool=None, pool_id=None, key=None, refresh_ms=500, rpc_cookie=None, rpc_user=None, rpc_password_file=None, worker=None, plain_shares=false))]
+    #[pyo3(signature = (rpc=None, payee=None, pool=None, pool_id=None, key=None, refresh_ms=500, rpc_cookie=None, rpc_user=None, rpc_password_file=None, worker=None, plain_shares=false, prove_threads=0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         rpc: Option<String>,
@@ -260,6 +264,7 @@ impl Miner {
         rpc_password_file: Option<String>,
         worker: Option<String>,
         plain_shares: bool,
+        prove_threads: usize,
     ) -> PyResult<Self> {
         let cli = Cli {
             rpc: RpcArgs {
@@ -293,11 +298,21 @@ impl Miner {
             stats: Mutex::new(Stats::default()),
             busy: Mutex::new(0),
         });
+        let pool = match prove_threads {
+            0 => None,
+            n => Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .thread_name(|i| format!("bombyx-prove-{i}"))
+                    .build()
+                    .map_err(|e| PyRuntimeError::new_err(format!("prover threads: {e}")))?,
+            ),
+        };
         let (tx, rx) = sync_channel(PENDING as usize);
         let worker = Arc::clone(&inner);
         thread::Builder::new()
             .name("bombyx-prove".into())
-            .spawn(move || worker.prove_loop(rx))
+            .spawn(move || worker.prove_loop(rx, pool))
             .map_err(|e| PyRuntimeError::new_err(format!("spawn prover: {e}")))?;
         Ok(Self { inner, tx })
     }
@@ -362,6 +377,20 @@ fn plain<'py>(py: Python<'py>, a: &Bound<'py, PyAny>, w: &Bound<'py, Weights>, m
     Ok(i32_bytes(py, &c))
 }
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[pyfunction]
+fn plain_cuda(py: Python<'_>, a_ptr: u64, a_rows: usize, m: usize, w: &Bound<'_, Weights>, c_ptr: u64) -> PyResult<()> {
+    let w = Arc::clone(&w.get().0);
+    let (d, g) = w.cuda().ok_or_else(|| PyValueError::new_err("weights are not on a CUDA device"))?;
+    if m == 0 || a_rows < m.div_ceil(32) * 32 {
+        return Err(PyValueError::new_err("a must hold m rows padded to a multiple of 32"));
+    }
+    // SAFETY: the Python caller (bombyx_worker.linear) passes data_ptr() of contiguous CUDA tensors on device 0:
+    // a is a_rows×k int8 with a_rows ≥ pad32(m), c is m×n int32; torch keeps both alive and runs on the same legacy
+    // default stream, so the launch is ordered after a is written and before c is read.
+    py.allow_threads(|| unsafe { d.plain_device(a_ptr, m, g, c_ptr) }).map_err(PyValueError::new_err)
+}
+
 #[pyfunction]
 fn device() -> String {
     mining::device_name()
@@ -379,6 +408,8 @@ fn bombyx_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plain, m)?)?;
     m.add_function(wrap_pyfunction!(minable, m)?)?;
     m.add_function(wrap_pyfunction!(device, m)?)?;
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    m.add_function(wrap_pyfunction!(plain_cuda, m)?)?;
     m.add("INT7_MIN", mining::INT7_MIN)?;
     m.add("INT7_MAX", mining::INT7_MAX)?;
     Ok(())

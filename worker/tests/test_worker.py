@@ -352,3 +352,122 @@ def test_hold_lock_blocks_an_exclusive_lock(tmp_path):
         a.close()
         b.close()
         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and hasattr(bombyx_native, "plain_cuda")), reason="needs CUDA")
+def test_cuda_device_gemm_matches_host():
+    backend = PlainBackend()
+    g = torch.Generator().manual_seed(3)
+    for n, k in [(2048, 2048), (6144, 2048), (2048, 6144), (77, 1088)]:
+        bt = torch.randint(-64, 64, (n, k), generator=g, dtype=torch.int8).numpy()
+        w = backend.prepare(bt)
+        for m in [1, 2, 4, 17, 31, 32, 33, 74, 200]:
+            a = torch.randint(-64, 64, (m, k), generator=g, dtype=torch.int8)
+            dev = backend.gemm_device(a.cuda(), w)
+            assert dev is not None and dev.shape == (m, n) and dev.dtype == torch.int32
+            assert torch.equal(dev.cpu(), torch.from_numpy(np.array(backend.gemm(a.numpy(), w)))), (m, n, k)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and hasattr(bombyx_native, "plain_cuda")), reason="needs CUDA")
+def test_cuda_int7_linear_matches_cpu_path():
+    torch.manual_seed(5)
+    lin = nn.Linear(2048, 6144, bias=True).to(torch.bfloat16)
+    x = torch.randn(3, 5, 2048, dtype=torch.bfloat16)
+    cpu = Int7Linear(lin, PlainBackend())
+    gpu = Int7Linear(lin, PlainBackend()).cuda()
+    with torch.inference_mode():
+        q_cpu, _ = quant_rows(x.reshape(-1, 2048))
+        q_gpu, _ = quant_rows(x.cuda().reshape(-1, 2048))
+        same = torch.equal(q_cpu, q_gpu.cpu())
+        y_cpu, y_gpu = cpu(x), gpu(x.cuda()).cpu()
+    assert y_gpu.shape == y_cpu.shape
+    if same:
+        torch.testing.assert_close(y_gpu, y_cpu, rtol=1e-2, atol=1e-2)
+
+
+def test_economy_breakeven_and_phase_summary():
+    from bombyx_worker.economy import decode_breakeven_price_per_1k, summarize_gemm_economy
+
+    assert decode_breakeven_price_per_1k(1000, 50, 0) == 20_000
+    assert decode_breakeven_price_per_1k(1000, 50, 1000) == 0
+    assert decode_breakeven_price_per_1k(1000, 50, 500) == 10_000
+    assert decode_breakeven_price_per_1k(1, 3, 0) == 334
+    with pytest.raises(ValueError):
+        decode_breakeven_price_per_1k(-1, 10, 0)
+    with pytest.raises(ValueError):
+        decode_breakeven_price_per_1k(10, 0, 0)
+    with pytest.raises(ValueError):
+        decode_breakeven_price_per_1k(10, 10, 1001)
+
+    entries = [
+        ("prefill", "l0", 128, 2048, 2048),
+        ("decode", "l0", 4, 2048, 2048),
+        ("decode", "l1", 74, 2048, 2048),
+    ]
+    s = summarize_gemm_economy(entries, lambda m, n, k: m >= 74 and n >= 512 and k >= 1024)
+    assert s["prefill_gemms"] == 1 and s["minable_prefill_gemms"] == 1
+    assert s["decode_gemms"] == 2 and s["minable_decode_gemms"] == 1
+    assert s["minable_prefill_macs"] == 128 * 2048 * 2048
+    assert s["minable_decode_macs"] == 74 * 2048 * 2048
+    assert s["minable_mac_ratio"] == round((128 + 74) / (128 + 4 + 74), 4)
+
+
+def test_gemm_log_tracks_prefill_and_decode_phases():
+    log = GemmLog()
+    log.set_phase("prefill")
+    log.add("layer0", 80, 2048, 1024)
+    log.set_phase("decode")
+    log.add("layer0", 74, 2048, 1024)
+    assert log.shapes == [("layer0", 80, 2048, 1024), ("layer0", 74, 2048, 1024)]
+    assert log.entries == [("prefill", "layer0", 80, 2048, 1024), ("decode", "layer0", 74, 2048, 1024)]
+
+
+def test_infer_length_sorting_preserves_custom_id_order():
+    from bombyx_worker.cli import infer
+
+    class MiniTok:
+        eos_token_id = 0
+        def apply_chat_template(self, msgs, **kw):
+            return list(range(1, 1 + len(msgs[0]["content"].split())))
+        def pad(self, d, **kw):
+            xs = d["input_ids"]
+            w = max(len(x) for x in xs)
+            ids = torch.tensor([[0] * (w - len(x)) + x for x in xs], dtype=torch.long)
+            mask = torch.tensor([[0] * (w - len(x)) + [1] * len(x) for x in xs], dtype=torch.long)
+            class Enc(dict):
+                def to(self, _):
+                    return self
+            return Enc({"input_ids": ids, "attention_mask": mask})
+        def encode(self, s, **kw):
+            return s.split()
+        def decode(self, ids, **kw):
+            return " ".join(str(i) for i in ids)
+
+    class MiniModel:
+        device = torch.device("cpu")
+        class config:
+            max_position_embeddings = 64
+            vocab_size = 32
+        class generation_config:
+            eos_token_id = 0
+        def __call__(self, input_ids, attention_mask, position_ids, cache, use_cache, logits_to_keep):
+            b = input_ids.shape[0]
+            logits = torch.full((b, 1, 32), -10.0)
+            if cache is None:
+                for i in range(b):
+                    tok_id = int(attention_mask[i].sum().item())
+                    logits[i, 0, tok_id] = 10.0
+                return type("O", (), {"logits": logits, "cache": 1})()
+            logits[:, 0, 0] = 10.0
+            return type("O", (), {"logits": logits, "cache": cache + 1})()
+
+    reqs = [
+        Request("r-long", "m", [{"role": "user", "content": "a b c d e"}], 4),
+        Request("r-short", "m", [{"role": "user", "content": "x"}], 4),
+        Request("r-mid", "m", [{"role": "user", "content": "p q r"}], 4),
+    ]
+    log = GemmLog()
+    out = [json.loads(l) for l in infer(MiniTok(), MiniModel(), reqs, batch_lines=2, log=log, sort_by_length=True)]
+    assert [r["custom_id"] for r in out] == ["r-long", "r-short", "r-mid"]
+    assert [r["response"]["body"]["choices"][0]["message"]["content"] for r in out] == ["5", "1", "3"]
+    assert log.phase == "decode"
