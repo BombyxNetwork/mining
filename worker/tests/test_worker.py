@@ -581,3 +581,76 @@ def test_retrieval_embeddings_and_rerank_pure_prefill():
     res = rr_out[0]["response"]["body"]["results"]
     assert [x["index"] for x in res] == [1, 2]
     assert 0.0 <= res[1]["relevance_score"] <= res[0]["relevance_score"] <= 1.0
+
+
+def test_retrieval_cls_special_tokens_and_xlmr_context_limit():
+    from bombyx_worker.retrieval import (
+        EMBEDDING_ENDPOINT,
+        RERANK_ENDPOINT,
+        _max_context_length,
+        infer_embeddings,
+        infer_rerank,
+        parse_embedding_batch,
+        parse_rerank_batch,
+    )
+
+    CLS_ID, EOS_ID, PAD_ID = 100, 102, 1
+
+    class XlmrTok:
+        eos_token_id = EOS_ID
+        def encode(self, a, b=None, add_special_tokens=True):
+            body = [len(w) + 10 for w in a.split()]
+            if b is not None:
+                body = body + [EOS_ID] + [len(w) + 20 for w in b.split()]
+            return ([CLS_ID] + body + [EOS_ID]) if add_special_tokens else body
+        def pad(self, d, **kw):
+            xs = d["input_ids"]
+            w = max(len(x) for x in xs)
+            ids = torch.tensor([x + [PAD_ID] * (w - len(x)) for x in xs], dtype=torch.long)
+            mask = torch.tensor([[1] * len(x) + [0] * (w - len(x)) for x in xs], dtype=torch.long)
+            class Enc(dict):
+                def to(self, _):
+                    return self
+            return Enc({"input_ids": ids, "attention_mask": mask})
+
+    class XlmrEmbedModel:
+        device = torch.device("cpu")
+        class config:
+            model_type = "xlm-roberta"
+            max_position_embeddings = 8194
+            pad_token_id = 1
+        def __call__(self, input_ids, attention_mask, output_hidden_states=True, use_cache=False):
+            b, t = input_ids.shape
+            h = torch.zeros(b, t, 2, dtype=torch.float32)
+            for i in range(b):
+                for j in range(t):
+                    if int(input_ids[i, j].item()) == CLS_ID:
+                        h[i, j, 0] = 1.0
+                    else:
+                        h[i, j, 1] = 1.0
+            return type("O", (), {"last_hidden_state": h})()
+
+    assert _max_context_length(XlmrEmbedModel()) == 8192
+
+    emb_raw = (json.dumps({"custom_id": "c1", "method": "POST", "url": EMBEDDING_ENDPOINT, "body": {"model": "bge-m3", "input": "hello world"}}) + "\n").encode()
+    emb_out = [json.loads(l) for l in infer_embeddings(XlmrTok(), XlmrEmbedModel(), parse_embedding_batch(emb_raw), batch_lines=4, pooling="cls", dimensions=2, normalize=True)]
+    body = emb_out[0]["response"]["body"]
+    assert body["data"][0]["embedding"] == [1.0, 0.0]
+    assert body["usage"]["prompt_tokens"] == 2
+
+    class XlmrRerankModel:
+        device = torch.device("cpu")
+        class config:
+            model_type = "xlm-roberta"
+            max_position_embeddings = 8194
+            pad_token_id = 1
+        def __call__(self, input_ids, attention_mask, use_cache=False):
+            cls_ok = (input_ids[:, 0] == CLS_ID).to(torch.float32)
+            scores = (cls_ok * 2.0 + attention_mask.sum(dim=1).to(torch.float32) * 0.1).unsqueeze(-1)
+            return type("O", (), {"logits": scores})()
+
+    rr_raw = (json.dumps({"custom_id": "r1", "method": "POST", "url": RERANK_ENDPOINT, "body": {"model": "bge-reranker-v2-m3", "query": "q", "documents": ["short", "much longer doc here"]}}) + "\n").encode()
+    rr_out = [json.loads(l) for l in infer_rerank(XlmrTok(), XlmrRerankModel(), parse_rerank_batch(rr_raw), batch_lines=4, scoring="sigmoid")]
+    res = rr_out[0]["response"]["body"]["results"]
+    assert [x["index"] for x in res] == [1, 0]
+    assert res[1]["relevance_score"] > 0.85

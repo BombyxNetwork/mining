@@ -83,7 +83,7 @@ def load(model_dir: str, backend, layout: str, log: GemmLog, device: torch.devic
     from transformers import AutoModel, AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(model_dir)
-    tok.padding_side = "left"
+    tok.padding_side = "left" if kind == "chat" else "right"
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     if kind == "rerank":

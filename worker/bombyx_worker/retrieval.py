@@ -150,8 +150,19 @@ def _batch_line(custom_id: str, response, error) -> str:
     return json.dumps(row, ensure_ascii=False) + "\n"
 
 
-def _encode_text(tok, text: str) -> list[int]:
-    ids = tok.encode(text, add_special_tokens=False)
+def _max_context_length(model) -> int:
+    cfg = getattr(model, "config", None)
+    max_pos = getattr(cfg, "max_position_embeddings", 1 << 20)
+    mtype = getattr(cfg, "model_type", "") or ""
+    if mtype in ("roberta", "xlm-roberta", "camembert"):
+        pad_id = getattr(cfg, "pad_token_id", 1)
+        if isinstance(pad_id, int) and pad_id >= 0:
+            return max(1, max_pos - pad_id - 1)
+    return max_pos
+
+
+def _encode_text(tok, text: str, *, add_special_tokens: bool = True) -> list[int]:
+    ids = tok.encode(text, add_special_tokens=add_special_tokens)
     return ids if ids else [getattr(tok, "eos_token_id", 0) or 0]
 
 
@@ -178,14 +189,15 @@ def infer_embeddings(
 ) -> list[str]:
     if log is not None:
         log.set_phase("prefill")
-    context = getattr(getattr(model, "config", None), "max_position_embeddings", 1 << 20)
+    context = _max_context_length(model)
     flat: list[tuple[int, int, list[int]]] = []
     req_tokens = [0] * len(reqs)
     req_errors: list[str | None] = [None] * len(reqs)
     for ri, r in enumerate(reqs):
         for ii, text in enumerate(r.inputs):
-            ids = _encode_text(tok, text)
-            req_tokens[ri] += max(1, len(ids))
+            meter_ids = tok.encode(text, add_special_tokens=False)
+            req_tokens[ri] += max(1, len(meter_ids))
+            ids = _encode_text(tok, text, add_special_tokens=True)
             if len(ids) > context:
                 req_errors[ri] = f"input[{ii}] length {len(ids)} exceeds context {context}"
                 break
@@ -253,7 +265,7 @@ def infer_rerank(
 ) -> list[str]:
     if log is not None:
         log.set_phase("prefill")
-    context = getattr(getattr(model, "config", None), "max_position_embeddings", 1 << 20)
+    context = _max_context_length(model)
     flat: list[tuple[int, int, list[int]]] = []
     req_tokens = [0] * len(reqs)
     req_errors: list[str | None] = [None] * len(reqs)
