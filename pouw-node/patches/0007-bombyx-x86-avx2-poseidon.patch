@@ -1,0 +1,210 @@
+Bombyx: Packed SIMD 4-way batch Poseidon for x86_64 AVX2 / AVX-512 / ARM64 NEON Merkle trees (applies after 0001-0006).
+Base: Pearl commit c205b5e5737f4ba5a82b37464a9b46d1860519a9 (ISC, see /pearl/LICENSE).
+Prover only: evaluates 4 independent Poseidon permutations in parallel via F::Packing (Avx2GoldilocksField on x86_64 AVX2)
+inside 8-leaf Merkle subtrees with bit-exact digest layout; zero consensus or v2_cache.bin changes.
+
+diff -ruN a/plonky2/plonky2/src/hash/merkle_tree.rs b/plonky2/plonky2/src/hash/merkle_tree.rs
+--- a/plonky2/plonky2/src/hash/merkle_tree.rs	2026-12-28 03:58:44
++++ b/plonky2/plonky2/src/hash/merkle_tree.rs	2026-12-29 16:35:42
+@@ -133,6 +133,35 @@
+     if digests_buf.is_empty() {
+         // Base case: single leaf
+         H::hash_or_noop(&leaves[0])
++    } else if digests_buf.len() == 14 && leaves.len() == 8 {
++        // Fast batched 8-leaf subtree: exact same buffer layout as recursive fill_subtree_serial,
++        // computing the 4 bottom internal nodes in one SIMD two_to_one_batch4 call.
++        let h0 = H::hash_or_noop(&leaves[0]);
++        let h1 = H::hash_or_noop(&leaves[1]);
++        let h2 = H::hash_or_noop(&leaves[2]);
++        let h3 = H::hash_or_noop(&leaves[3]);
++        let h4 = H::hash_or_noop(&leaves[4]);
++        let h5 = H::hash_or_noop(&leaves[5]);
++        let h6 = H::hash_or_noop(&leaves[6]);
++        let h7 = H::hash_or_noop(&leaves[7]);
++        let [n01, n23, n45, n67] = H::two_to_one_batch4([h0, h2, h4, h6], [h1, h3, h5, h7]);
++        let n0123 = H::two_to_one(n01, n23);
++        let n4567 = H::two_to_one(n45, n67);
++        digests_buf[0].write(h0);
++        digests_buf[1].write(h1);
++        digests_buf[2].write(n01);
++        digests_buf[3].write(n23);
++        digests_buf[4].write(h2);
++        digests_buf[5].write(h3);
++        digests_buf[6].write(n0123);
++        digests_buf[7].write(n4567);
++        digests_buf[8].write(h4);
++        digests_buf[9].write(h5);
++        digests_buf[10].write(n45);
++        digests_buf[11].write(n67);
++        digests_buf[12].write(h6);
++        digests_buf[13].write(h7);
++        H::two_to_one(n0123, n4567)
+     } else {
+         let (left_digests_buf, right_digests_buf) = digests_buf.split_at_mut(digests_buf.len() / 2);
+         let (left_digest_mem, left_digests_buf) = left_digests_buf.split_last_mut().unwrap();
+diff -ruN a/plonky2/plonky2/src/hash/poseidon.rs b/plonky2/plonky2/src/hash/poseidon.rs
+--- a/plonky2/plonky2/src/hash/poseidon.rs	2026-12-28 03:59:51
++++ b/plonky2/plonky2/src/hash/poseidon.rs	2026-12-29 16:35:42
+@@ -886,6 +886,141 @@
+     fn two_to_one(left: Self::Hash, right: Self::Hash) -> Self::Hash {
+         compress::<F, Self::Permutation>(left, right)
+     }
++
++    #[inline]
++    fn two_to_one_batch4(left: [Self::Hash; 4], right: [Self::Hash; 4]) -> [Self::Hash; 4] {
++        use crate::hash::hash_types::NUM_HASH_OUT_ELTS;
++        let mut states = [[F::ZERO; SPONGE_WIDTH]; 4];
++        for lane in 0..4 {
++            states[lane][..NUM_HASH_OUT_ELTS].copy_from_slice(&left[lane].elements);
++            states[lane][NUM_HASH_OUT_ELTS..2 * NUM_HASH_OUT_ELTS]
++                .copy_from_slice(&right[lane].elements);
++        }
++        let out = poseidon_batch_4::<F>(&states);
++        core::array::from_fn(|lane| HashOut {
++            elements: out[lane][..NUM_HASH_OUT_ELTS].try_into().unwrap(),
++        })
++    }
++}
++
++#[inline(always)]
++fn packed_mds_layer<F: Poseidon, P: PackedField<Scalar = F>>(
++    state: &[P; SPONGE_WIDTH],
++) -> [P; SPONGE_WIDTH] {
++    let mut out = [P::ZEROS; SPONGE_WIDTH];
++    for r in 0..SPONGE_WIDTH {
++        let mut acc = P::ZEROS;
++        for i in 0..SPONGE_WIDTH {
++            acc += state[(i + r) % SPONGE_WIDTH] * F::from_canonical_u64(F::MDS_MATRIX_CIRC[i]);
++        }
++        if F::MDS_MATRIX_DIAG[r] != 0 {
++            acc += state[r] * F::from_canonical_u64(F::MDS_MATRIX_DIAG[r]);
++        }
++        out[r] = acc;
++    }
++    out
++}
++
++/// Packed SIMD Poseidon permutation over `P` (4-way on x86_64 AVX2, 8-way on AVX-512, 2-way on NEON).
++#[inline]
++pub fn poseidon_packed<F: Poseidon, P: PackedField<Scalar = F>>(
++    mut state: [P; SPONGE_WIDTH],
++) -> [P; SPONGE_WIDTH] {
++    let mut round_ctr = 0usize;
++    for _ in 0..HALF_N_FULL_ROUNDS {
++        for i in 0..SPONGE_WIDTH {
++            state[i] += F::from_canonical_u64(ALL_ROUND_CONSTANTS[i + SPONGE_WIDTH * round_ctr]);
++        }
++        for s in state.iter_mut() {
++            let x = *s;
++            let x2 = x * x;
++            let x4 = x2 * x2;
++            *s = (x * x2) * x4;
++        }
++        state = packed_mds_layer::<F, P>(&state);
++        round_ctr += 1;
++    }
++
++    for i in 0..SPONGE_WIDTH {
++        state[i] += F::from_canonical_u64(F::FAST_PARTIAL_FIRST_ROUND_CONSTANT[i]);
++    }
++    let mut init_out = [P::ZEROS; SPONGE_WIDTH];
++    init_out[0] = state[0];
++    for r in 1..SPONGE_WIDTH {
++        for c in 1..SPONGE_WIDTH {
++            init_out[c] +=
++                state[r] * F::from_canonical_u64(F::FAST_PARTIAL_ROUND_INITIAL_MATRIX[r - 1][c - 1]);
++        }
++    }
++    state = init_out;
++
++    let mds0to0 = F::from_canonical_u64(F::MDS_MATRIX_CIRC[0] + F::MDS_MATRIX_DIAG[0]);
++    for r in 0..N_PARTIAL_ROUNDS {
++        let x = state[0];
++        let x2 = x * x;
++        let x4 = x2 * x2;
++        state[0] = (x * x2) * x4 + F::from_canonical_u64(F::FAST_PARTIAL_ROUND_CONSTANTS[r]);
++        let s0 = state[0];
++        let mut d = s0 * mds0to0;
++        for i in 1..SPONGE_WIDTH {
++            d += state[i] * F::from_canonical_u64(F::FAST_PARTIAL_ROUND_W_HATS[r][i - 1]);
++        }
++        let mut next = [P::ZEROS; SPONGE_WIDTH];
++        next[0] = d;
++        for i in 1..SPONGE_WIDTH {
++            next[i] = s0 * F::from_canonical_u64(F::FAST_PARTIAL_ROUND_VS[r][i - 1]) + state[i];
++        }
++        state = next;
++    }
++    round_ctr += N_PARTIAL_ROUNDS;
++
++    for _ in 0..HALF_N_FULL_ROUNDS {
++        for i in 0..SPONGE_WIDTH {
++            state[i] += F::from_canonical_u64(ALL_ROUND_CONSTANTS[i + SPONGE_WIDTH * round_ctr]);
++        }
++        for s in state.iter_mut() {
++            let x = *s;
++            let x2 = x * x;
++            let x4 = x2 * x2;
++            *s = (x * x2) * x4;
++        }
++        state = packed_mds_layer::<F, P>(&state);
++        round_ctr += 1;
++    }
++    debug_assert_eq!(round_ctr, N_ROUNDS);
++    state
++}
++
++/// Evaluate 4 independent Poseidon permutations using `F::Packing` (AVX2 4-way / AVX-512 / NEON).
++#[inline]
++pub fn poseidon_batch_4<F: RichField>(
++    inputs: &[[F; SPONGE_WIDTH]; 4],
++) -> [[F; SPONGE_WIDTH]; 4] {
++    let w = F::Packing::WIDTH;
++    if w == 1 {
++        return core::array::from_fn(|i| F::poseidon(inputs[i]));
++    }
++    let mut out = [[F::ZERO; SPONGE_WIDTH]; 4];
++    let mut base = 0usize;
++    while base < 4 {
++        let lanes = (4 - base).min(w);
++        let mut packed = [F::Packing::ZEROS; SPONGE_WIDTH];
++        for i in 0..SPONGE_WIDTH {
++            let slice = packed[i].as_slice_mut();
++            for l in 0..lanes {
++                slice[l] = inputs[base + l][i];
++            }
++        }
++        let res = poseidon_packed::<F, F::Packing>(packed);
++        for i in 0..SPONGE_WIDTH {
++            let slice = res[i].as_slice();
++            for l in 0..lanes {
++                out[base + l][i] = slice[l];
++            }
++        }
++        base += lanes;
++    }
++    out
+ }
+ 
+ impl<F: RichField> AlgebraicHasher<F> for PoseidonHash {
+diff -ruN a/plonky2/plonky2/src/plonk/config.rs b/plonky2/plonky2/src/plonk/config.rs
+--- a/plonky2/plonky2/src/plonk/config.rs	2026-12-28 03:59:51
++++ b/plonky2/plonky2/src/plonk/config.rs	2026-12-29 16:35:42
+@@ -76,6 +76,17 @@
+     }
+ 
+     fn two_to_one(left: Self::Hash, right: Self::Hash) -> Self::Hash;
++
++    /// Batched 4-way two-to-one compression (overridden by SIMD-capable hashers such as PoseidonHash).
++    #[inline]
++    fn two_to_one_batch4(left: [Self::Hash; 4], right: [Self::Hash; 4]) -> [Self::Hash; 4] {
++        [
++            Self::two_to_one(left[0], right[0]),
++            Self::two_to_one(left[1], right[1]),
++            Self::two_to_one(left[2], right[2]),
++            Self::two_to_one(left[3], right[3]),
++        ]
++    }
+ }
+ 
+ /// Trait for algebraic hash functions, built from a permutation using the sponge construction.

@@ -8,10 +8,11 @@ from torch import nn
 from .quant import quant_rows
 
 LINEAR_RE = re.compile(
-    r"model\.layers\.(\d+)\.(?:self_attn|mlp|linear_attn)\."
-    r"(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj|in_proj_qkv|in_proj_z|out_proj)$"
+    r"model\.(?:language_model\.)?layers\.(\d+)\.(?:self_attn|mlp|linear_attn)\."
+    r"(q_proj|k_proj|v_proj|o_proj|qkv_proj|gate_proj|up_proj|down_proj|gate_up_proj|in_proj_qkv|in_proj_z|out_proj)$"
 )
 LAYOUTS = ("auto", "mixed", "all")
+ALL_LAYOUT_FAMILIES = ("qwen3_5", "gemma2", "gemma3", "llama", "mistral", "phi3", "phi4", "deepseek")
 
 
 class ReferenceBackend:
@@ -50,6 +51,16 @@ class PlainBackend:
 
     def gemm(self, a: np.ndarray, w) -> np.ndarray:
         return np.frombuffer(self._native.plain(a, w, a.shape[0]), dtype="<i4").reshape(a.shape[0], w.n)
+
+
+def create_native_miner(native, **kwargs):
+    try:
+        return native.Miner(**kwargs)
+    except TypeError as e:
+        if "prove_threads" in kwargs and "prove_threads" in str(e):
+            fallback = {k: v for k, v in kwargs.items() if k != "prove_threads"}
+            return native.Miner(**fallback)
+        raise
 
 
 class MiningBackend:
@@ -128,20 +139,30 @@ def scheme(name: str, num_layers: int, layout: str) -> bool:
         raise ValueError(f"unknown layout {layout!r}")
     if proj == "down_proj":
         return False
-    if proj in ("q_proj", "k_proj", "v_proj"):
+    if proj in ("q_proj", "k_proj", "v_proj", "qkv_proj"):
         return layer >= num_layers // 2
     return True
 
 
 def default_layout(model_type: str) -> str:
-    return "all" if model_type.startswith("qwen3_5") else "mixed"
+    mt = (model_type or "").lower()
+    return "all" if mt.startswith("qwen3_5") else "mixed"
+
+
+def _text_config(config):
+    return getattr(config, "text_config", config)
 
 
 def patch_model(model: nn.Module, backend, layout: str = "auto", log: GemmLog | None = None) -> list[str]:
-    num_layers = model.config.num_hidden_layers
+    cfg = _text_config(model.config)
+    num_layers = cfg.num_hidden_layers
     if layout == "auto":
-        layout = default_layout(model.config.model_type)
-    targets = [(n, mod) for n, mod in model.named_modules() if isinstance(mod, nn.Linear) and scheme(n, num_layers, layout)]
+        layout = default_layout(getattr(cfg, "model_type", getattr(model.config, "model_type", "")))
+    targets = [
+        (n, mod)
+        for n, mod in model.named_modules()
+        if "visual" not in n and isinstance(mod, nn.Linear) and scheme(n, num_layers, layout)
+    ]
     for name, lin in targets:
         parent_name, _, attr = name.rpartition(".")
         setattr(model.get_submodule(parent_name), attr, Int7Linear(lin, backend, name, log))

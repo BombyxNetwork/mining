@@ -318,6 +318,23 @@ def test_greedy_decode_equals_transformers_and_honours_each_limit():
         assert (text, reason) == (words(row[: r.max_out]), "length")
 
 
+def test_streaming_on_delta_matches_final_and_holds_stop_and_utf8():
+    from bombyx_worker.decode import safe_stream_prefix
+
+    assert safe_stream_prefix("hello\ufffd", ()) == "hello"
+    assert safe_stream_prefix("hello EN", ("END",)) == "hello "
+    assert safe_stream_prefix("hello E", ("END",)) == "hello "
+    assert safe_stream_prefix("hello X", ("END",)) == "hello X"
+
+    model, (ids, mask) = tiny_qwen3(), tiny_batch()
+    reqs = [Request(str(i), "m", [], n) for i, n in enumerate((3, 6, 1))]
+    chunks: list[list[str]] = [[] for _ in reqs]
+    got = generate(model, ids, mask, reqs, set(), words, on_delta=lambda i, d: chunks[i].append(d))
+    for i, (text, _reason) in enumerate(got):
+        assert "".join(chunks[i]) == text
+        assert len(chunks[i]) >= 1
+
+
 def test_eos_and_stop_strings_end_one_line_only():
     model, (ids, mask) = tiny_qwen3(), tiny_batch()
     reqs = [Request(str(i), "m", [], 4) for i in range(3)]
@@ -471,3 +488,78 @@ def test_infer_length_sorting_preserves_custom_id_order():
     assert [r["custom_id"] for r in out] == ["r-long", "r-short", "r-mid"]
     assert [r["response"]["body"]["choices"][0]["message"]["content"] for r in out] == ["5", "1", "3"]
     assert log.phase == "decode"
+
+
+def test_retrieval_embeddings_and_rerank_pure_prefill():
+    from bombyx_worker.retrieval import (
+        EMBEDDING_ENDPOINT,
+        RERANK_ENDPOINT,
+        detect_endpoint,
+        infer_embeddings,
+        infer_rerank,
+        parse_embedding_batch,
+        parse_rerank_batch,
+    )
+
+    class Tok:
+        eos_token_id = 0
+        def encode(self, a, b=None, **kw):
+            text = a if b is None else f"{a} {b}"
+            return [len(w) for w in text.split()] or [1]
+        def pad(self, d, **kw):
+            xs = d["input_ids"]
+            w = max(len(x) for x in xs)
+            ids = torch.tensor([[0] * (w - len(x)) + x for x in xs], dtype=torch.long)
+            mask = torch.tensor([[0] * (w - len(x)) + [1] * len(x) for x in xs], dtype=torch.long)
+            class Enc(dict):
+                def to(self, _):
+                    return self
+            return Enc({"input_ids": ids, "attention_mask": mask})
+
+    class EmbedModel:
+        device = torch.device("cpu")
+        class config:
+            max_position_embeddings = 64
+        def __call__(self, input_ids, attention_mask, output_hidden_states=True, use_cache=False):
+            b, t = input_ids.shape
+            h = torch.zeros(b, t, 4, dtype=torch.float32)
+            for i in range(b):
+                h[i, :, 0] = 3.0
+                h[i, :, 1] = 4.0
+                h[i, :, 2] = float(attention_mask[i].sum().item())
+            return type("O", (), {"last_hidden_state": h})()
+
+    emb_raw = (
+        json.dumps({"custom_id": "e1", "method": "POST", "url": EMBEDDING_ENDPOINT, "body": {"model": "bmx-embed-1", "input": ["hello world", "hi"]}}) + "\n"
+        + json.dumps({"custom_id": "e2", "method": "POST", "url": EMBEDDING_ENDPOINT, "body": {"model": "bmx-embed-1", "input": "single"}}) + "\n"
+    ).encode()
+    assert detect_endpoint(emb_raw) == EMBEDDING_ENDPOINT
+    emb_reqs = parse_embedding_batch(emb_raw)
+    log = GemmLog()
+    out = [json.loads(l) for l in infer_embeddings(Tok(), EmbedModel(), emb_reqs, batch_lines=2, pooling="mean", dimensions=2, normalize=True, log=log)]
+    assert log.phase == "prefill"
+    assert [r["custom_id"] for r in out] == ["e1", "e2"]
+    v = out[0]["response"]["body"]["data"][0]["embedding"]
+    assert len(v) == 2 and abs(v[0] - 0.6) < 1e-5 and abs(v[1] - 0.8) < 1e-5
+
+    out_i8 = [json.loads(l) for l in infer_embeddings(Tok(), EmbedModel(), emb_reqs, batch_lines=2, pooling="last", dimensions=2, normalize=True, encoding_format="int8")]
+    vi8 = out_i8[0]["response"]["body"]["data"][0]["embedding"]
+    assert all(type(x) is int and -127 <= x <= 127 for x in vi8)
+
+    class RerankModel:
+        device = torch.device("cpu")
+        class config:
+            max_position_embeddings = 64
+        def __call__(self, input_ids, attention_mask, use_cache=False):
+            scores = attention_mask.sum(dim=1, keepdim=True).to(torch.float32) * 0.5
+            return type("O", (), {"logits": scores})()
+
+    rr_raw = (
+        json.dumps({"custom_id": "r1", "method": "POST", "url": RERANK_ENDPOINT, "body": {"model": "bmx-rerank-1", "query": "q", "documents": ["a", "a b c", "a b"], "top_n": 2}}) + "\n"
+    ).encode()
+    assert detect_endpoint(rr_raw) == RERANK_ENDPOINT
+    rr_reqs = parse_rerank_batch(rr_raw)
+    rr_out = [json.loads(l) for l in infer_rerank(Tok(), RerankModel(), rr_reqs, batch_lines=2, scoring="sigmoid", log=log)]
+    res = rr_out[0]["response"]["body"]["results"]
+    assert [x["index"] for x in res] == [1, 2]
+    assert 0.0 <= res[1]["relevance_score"] <= res[0]["relevance_score"] <= 1.0

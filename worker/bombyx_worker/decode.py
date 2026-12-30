@@ -16,6 +16,27 @@ def cut_at_stop(text: str, stop: tuple[str, ...]) -> str | None:
     return text[: min(hits)] if hits else None
 
 
+def safe_stream_prefix(text: str, stop: tuple[str, ...]) -> str:
+    """Return the longest prefix of `text` safe to stream before the next token arrives."""
+    end = len(text)
+    while end > 0 and text[end - 1] == "\ufffd":
+        end -= 1
+    safe = text[:end]
+    if stop and safe:
+        hold = 0
+        for s in stop:
+            if not s:
+                continue
+            max_k = min(len(safe), len(s) - 1)
+            for k in range(max_k, hold, -1):
+                if safe.endswith(s[:k]):
+                    hold = k
+                    break
+        if hold:
+            safe = safe[:-hold]
+    return safe
+
+
 def constrain(logits: torch.Tensor, matcher) -> torch.Tensor:
     import xgrammar as xgr
 
@@ -27,7 +48,7 @@ def constrain(logits: torch.Tensor, matcher) -> torch.Tensor:
 
 
 @torch.inference_mode()
-def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int], detok, grammars=None, log=None) -> list[tuple[str, str]]:
+def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int], detok, grammars=None, log=None, on_delta=None) -> list[tuple[str, str]]:
     gens = [torch.Generator().manual_seed(r.seed % 2**63) for r in reqs]
     if grammars is None:
         matchers = [None] * len(reqs)
@@ -36,10 +57,21 @@ def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int
 
         matchers = [None if g is None else xgr.GrammarMatcher(g, override_stop_tokens=sorted(eos)) for g in grammars]
     tokens: list[list[int]] = [[] for _ in reqs]
+    emitted: list[int] = [0] * len(reqs)
     done: list[tuple[str, str] | None] = [None] * len(reqs)
     filler = min(eos, default=0)
     ids, mask, cache = input_ids, attention_mask, None
     pos = (mask.cumsum(-1) - 1).clamp(min=0)
+
+    def emit_up_to(i: int, text: str) -> None:
+        if on_delta is None:
+            return
+        if len(text) > emitted[i]:
+            delta = text[emitted[i] :]
+            emitted[i] = len(text)
+            if delta:
+                on_delta(i, delta)
+
     while True:
         if log is not None:
             log.set_phase("prefill" if cache is None else "decode")
@@ -59,15 +91,22 @@ def generate(model, input_ids, attention_mask, reqs: list[Request], eos: set[int
             if matchers[i] is not None and not matchers[i].accept_token(t):
                 raise RuntimeError(f"grammar rejected token {t}")
             if t in eos:
-                done[i] = (detok(tokens[i]), "stop")
+                final_text = detok(tokens[i])
+                emit_up_to(i, final_text)
+                done[i] = (final_text, "stop")
                 continue
             tokens[i].append(t)
             step[i] = t
-            cut = cut_at_stop(detok(tokens[i]), req.stop) if req.stop else None
+            cur_text = detok(tokens[i]) if (req.stop or on_delta is not None or len(tokens[i]) >= req.max_out) else ""
+            cut = cut_at_stop(cur_text, req.stop) if req.stop else None
             if cut is not None:
+                emit_up_to(i, cut)
                 done[i] = (cut, "stop")
             elif len(tokens[i]) >= req.max_out:
-                done[i] = (detok(tokens[i]), "length")
+                emit_up_to(i, cur_text)
+                done[i] = (cur_text, "length")
+            elif on_delta is not None:
+                emit_up_to(i, safe_stream_prefix(cur_text, req.stop))
         if all(d is not None for d in done):
             return done
         ids = torch.tensor(step, device=mask.device).unsqueeze(1)

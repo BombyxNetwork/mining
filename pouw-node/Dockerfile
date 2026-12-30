@@ -4,6 +4,8 @@
 # Run: docker run --rm --network none bombyx-pouw-node:<tag> <command>
 ARG BASE=bombyx-zkpow-base:c205b5e
 FROM ${BASE}
+ARG RUSTFLAGS=""
+ENV RUSTFLAGS=${RUSTFLAGS}
 
 COPY pouw-node/patches /bombyx-patches
 WORKDIR /pearl
