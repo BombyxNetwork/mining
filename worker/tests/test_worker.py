@@ -108,6 +108,24 @@ def test_qwen35_layers_and_default_layout():
     assert default_layout("qwen3_5_text") == "all" and default_layout("qwen3") == "mixed"
 
 
+def test_xlm_roberta_encoder_layers_and_default_layout():
+    for prefix in ("", "roberta.", "bert.", "model."):
+        for proj in (
+            "attention.self.query",
+            "attention.self.key",
+            "attention.self.value",
+            "attention.output.dense",
+            "intermediate.dense",
+            "output.dense",
+        ):
+            assert scheme(f"{prefix}encoder.layer.0.{proj}", 24, "all")
+            assert scheme(f"{prefix}encoder.layer.23.{proj}", 24, "mixed")
+    assert not scheme("pooler.dense", 24, "all")
+    assert not scheme("classifier.out_proj", 24, "all")
+    assert default_layout("xlm-roberta") == "all"
+    assert default_layout("bert") == "all"
+
+
 def tiny_qwen35(dtype=torch.bfloat16):
     from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 

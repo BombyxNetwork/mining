@@ -8,11 +8,16 @@ from torch import nn
 from .quant import quant_rows
 
 LINEAR_RE = re.compile(
-    r"model\.(?:language_model\.)?layers\.(\d+)\.(?:self_attn|mlp|linear_attn)\."
-    r"(q_proj|k_proj|v_proj|o_proj|qkv_proj|gate_proj|up_proj|down_proj|gate_up_proj|in_proj_qkv|in_proj_z|out_proj)$"
+    r"(?:"
+    r"model\.(?:language_model\.)?layers\.(?P<dec_layer>\d+)\.(?:self_attn|mlp|linear_attn)\."
+    r"(?P<dec_proj>q_proj|k_proj|v_proj|o_proj|qkv_proj|gate_proj|up_proj|down_proj|gate_up_proj|in_proj_qkv|in_proj_z|out_proj)"
+    r"|"
+    r"(?:(?:roberta|bert|model)\.)?encoder\.layer\.(?P<enc_layer>\d+)\."
+    r"(?P<enc_proj>attention\.self\.(?:query|key|value)|attention\.output\.dense|intermediate\.dense|output\.dense)"
+    r")$"
 )
 LAYOUTS = ("auto", "mixed", "all")
-ALL_LAYOUT_FAMILIES = ("qwen3_5", "gemma2", "gemma3", "llama", "mistral", "phi3", "phi4", "deepseek")
+ALL_LAYOUT_FAMILIES = ("qwen3_5", "gemma2", "gemma3", "llama", "mistral", "phi3", "phi4", "deepseek", "xlm-roberta", "roberta", "bert")
 
 
 class ReferenceBackend:
@@ -132,7 +137,8 @@ def scheme(name: str, num_layers: int, layout: str) -> bool:
     m = LINEAR_RE.match(name)
     if m is None:
         return False
-    layer, proj = int(m.group(1)), m.group(2)
+    layer = int(m.group("dec_layer") or m.group("enc_layer"))
+    proj = m.group("dec_proj") or m.group("enc_proj")
     if layout == "all":
         return True
     if layout != "mixed":
@@ -146,7 +152,9 @@ def scheme(name: str, num_layers: int, layout: str) -> bool:
 
 def default_layout(model_type: str) -> str:
     mt = (model_type or "").lower()
-    return "all" if mt.startswith("qwen3_5") else "mixed"
+    if mt.startswith(("qwen3_5", "xlm-roberta", "xlm_roberta", "roberta", "bert")):
+        return "all"
+    return "mixed"
 
 
 def _text_config(config):
