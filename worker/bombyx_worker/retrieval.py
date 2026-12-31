@@ -8,6 +8,7 @@ import torch
 EMBEDDING_ENDPOINT = "/v1/embeddings"
 RERANK_ENDPOINT = "/v1/rerank"
 MAX_EMBED_INPUTS = 128
+MAX_RERANK_DOCS = 256
 
 
 @dataclass(frozen=True)
@@ -89,8 +90,8 @@ def parse_rerank_batch(data: bytes) -> list[RerankRequest]:
             docs = body.get("documents")
             if not isinstance(query, str):
                 raise ValueError("body.query must be a string")
-            if not isinstance(docs, list) or not docs or not all(isinstance(d, str) for d in docs):
-                raise ValueError("body.documents must be a non-empty array of strings")
+            if not isinstance(docs, list) or not (1 <= len(docs) <= MAX_RERANK_DOCS) or not all(isinstance(d, str) for d in docs):
+                raise ValueError(f"body.documents must be an array of 1..={MAX_RERANK_DOCS} strings")
             top_n = body.get("top_n", len(docs))
             if type(top_n) is not int or not 1 <= top_n <= len(docs):
                 raise ValueError(f"body.top_n must be in 1..={len(docs)}")

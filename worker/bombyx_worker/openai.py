@@ -16,6 +16,8 @@ class Request:
 
 
 MAX_SCHEMA_BYTES = 8192
+MAX_MESSAGES = 256
+MAX_PROMPT_CHARS = 512 * 1024
 
 
 def response_format(v) -> str | None:
@@ -49,13 +51,17 @@ def parse_request(line: bytes, max_output_tokens: int) -> Request:
     if not isinstance(custom_id, str) or not isinstance(body, dict) or not isinstance(body.get("model"), str):
         raise ValueError("custom_id and body.model must be strings")
     messages = body.get("messages")
-    if not isinstance(messages, list) or not messages:
-        raise ValueError("body.messages must be a non-empty array")
+    if not isinstance(messages, list) or not (1 <= len(messages) <= MAX_MESSAGES):
+        raise ValueError(f"body.messages must be an array of 1..={MAX_MESSAGES} messages")
+    total_chars = 0
     for m in messages:
         if not isinstance(m, dict) or set(m) != {"role", "content"} or not isinstance(m["content"], str):
             raise ValueError("a message has exactly the keys role and content, with string content")
         if m["role"] not in ("system", "user", "assistant"):
             raise ValueError(f"unknown role {m['role']!r}")
+        total_chars += len(m["content"])
+        if total_chars > MAX_PROMPT_CHARS:
+            raise ValueError(f"total message content exceeds {MAX_PROMPT_CHARS} characters")
     if "max_tokens" in body and "max_completion_tokens" in body:
         raise ValueError("give max_tokens or max_completion_tokens, not both")
     max_out = body.get("max_tokens", body.get("max_completion_tokens", max_output_tokens))

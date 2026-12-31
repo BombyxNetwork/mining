@@ -304,7 +304,41 @@ def make_handler(runtime: ByoRuntime):
                 return False
             return True
 
+        def _is_loopback_bind(self) -> bool:
+            host = str(self.server.server_address[0] or "").lower()
+            return host in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+
+        def _check_origin_and_host(self) -> bool:
+            if not self._is_loopback_bind():
+                return True
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if host_hdr:
+                if host_hdr.startswith("["):
+                    host_only = host_hdr.split("]", 1)[0][1:]
+                else:
+                    host_only = host_hdr.split(":", 1)[0]
+                if host_only not in ("127.0.0.1", "::1", "localhost"):
+                    self._send_error(403, "invalid Host header for loopback server")
+                    return False
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs in ("cross-site", "same-site"):
+                self._send_error(403, "cross-origin browser requests are forbidden")
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                from urllib.parse import urlparse
+
+                parsed = urlparse(origin)
+                if (parsed.hostname or "").lower() not in ("127.0.0.1", "::1", "localhost"):
+                    self._send_error(403, "cross-origin requests are forbidden")
+                    return False
+            return True
+
         def _read_json(self) -> dict | None:
+            ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct != "application/json":
+                self._send_error(415, "Content-Type must be application/json")
+                return None
             raw_len = self.headers.get("Content-Length")
             try:
                 length = int(raw_len) if raw_len is not None else 0
@@ -327,6 +361,8 @@ def make_handler(runtime: ByoRuntime):
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
+            if not self._check_origin_and_host():
+                return
             if path == "/health":
                 self._send_json(200, {"status": "ok", "kind": runtime.kind, "model": runtime.model_name})
                 return
@@ -356,6 +392,8 @@ def make_handler(runtime: ByoRuntime):
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
+            if not self._check_origin_and_host():
+                return
             if not self._check_auth():
                 return
             body = self._read_json()
