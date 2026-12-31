@@ -82,22 +82,23 @@ def pick_device(name: str) -> torch.device:
 def load(model_dir: str, backend, layout: str, log: GemmLog, device: torch.device, kind: str = "chat"):
     from transformers import AutoModel, AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(model_dir)
+    tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
     tok.padding_side = "left" if kind == "chat" else "right"
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    load_kw = dict(dtype=torch.bfloat16, use_safetensors=True, local_files_only=True, trust_remote_code=False)
     if kind == "rerank":
         try:
-            model = AutoModelForSequenceClassification.from_pretrained(model_dir, dtype=torch.bfloat16)
+            model = AutoModelForSequenceClassification.from_pretrained(model_dir, **load_kw)
         except Exception:
-            model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16)
+            model = AutoModelForCausalLM.from_pretrained(model_dir, **load_kw)
     elif kind == "embedding":
         try:
-            model = AutoModel.from_pretrained(model_dir, dtype=torch.bfloat16)
+            model = AutoModel.from_pretrained(model_dir, **load_kw)
         except Exception:
-            model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16)
+            model = AutoModelForCausalLM.from_pretrained(model_dir, **load_kw)
     else:
-        model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16)
+        model = AutoModelForCausalLM.from_pretrained(model_dir, **load_kw)
     model.eval()
     conv.install(model.config.model_type)
     if layout == "auto":
@@ -299,6 +300,10 @@ def serve(args) -> int:
     if args.api_key_file:
         with open(args.api_key_file, encoding="utf-8") as f:
             api_key = f.readline().strip()
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not api_key:
+        raise SystemExit(
+            f"refusing to bind non-loopback address {args.host!r} without --api-key-file (or --api-key)"
+        )
     torch.set_num_threads(args.threads)
     device = pick_device(args.device)
     if args.prove_threads is None:

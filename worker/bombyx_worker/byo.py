@@ -135,7 +135,7 @@ class BombyxMiner:
         self.backend_name = backend
         self.plain_shares = plain_shares
         self.proof_wait_s = proof_wait_s
-        self.log = GemmLog()
+        self.log = GemmLog(retain_history=False, minable_fn=_default_minable)
         self.patched_layers: list[str] = []
         self._native_miner = None
         if backend == "reference":
@@ -199,26 +199,27 @@ class BombyxMiner:
             self.log.set_phase(prev)
 
     def stats(self) -> dict:
-        with self.log._lock:
-            shapes = list(self.log.shapes)
-            entries = list(self.log.entries)
-        minable = [s for s in shapes if _default_minable(s[1], s[2], s[3])]
-        macs = sum(m * n * k for _, m, n, k in shapes)
-        mined_macs = sum(m * n * k for _, m, n, k in minable)
-        econ = summarize_gemm_economy(entries, _default_minable)
-        prefill_ratio = round(econ["minable_prefill_macs"] / econ["prefill_macs"], 4) if econ["prefill_macs"] else 0.0
-        decode_ratio = round(econ["minable_decode_macs"] / econ["decode_macs"], 4) if econ["decode_macs"] else 0.0
+        s = self.log.summary()
+        prefill_ratio = round(s["minable_prefill_macs"] / s["prefill_macs"], 4) if s["prefill_macs"] else 0.0
+        decode_ratio = round(s["minable_decode_macs"] / s["decode_macs"], 4) if s["decode_macs"] else 0.0
         out = {
             "backend": self.backend_name,
             "plain_shares": self.plain_shares,
             "patched_layers": len(self.patched_layers),
-            "int7_gemms": len(shapes),
-            "minable_gemms": len(minable),
-            "int7_macs": macs,
-            "minable_macs": mined_macs,
+            "int7_gemms": s["int7_gemms"],
+            "minable_gemms": s["minable_gemms"],
+            "int7_macs": s["int7_macs"],
+            "minable_macs": s["minable_macs"],
             "prefill_minable_ratio": prefill_ratio,
             "decode_minable_ratio": decode_ratio,
-            **econ,
+            "prefill_gemms": s["prefill_gemms"],
+            "decode_gemms": s["decode_gemms"],
+            "prefill_macs": s["prefill_macs"],
+            "decode_macs": s["decode_macs"],
+            "minable_prefill_gemms": s["minable_prefill_gemms"],
+            "minable_decode_gemms": s["minable_decode_gemms"],
+            "minable_prefill_macs": s["minable_prefill_macs"],
+            "minable_decode_macs": s["minable_decode_macs"],
         }
         if self._native_miner is not None:
             out["miner"] = self._native_miner.stats()

@@ -92,7 +92,11 @@ class ByoRuntime:
                 def fanout_delta(idx: int, delta: str) -> None:
                     cb = batch[idx].on_delta
                     if cb is not None:
-                        cb(delta)
+                        try:
+                            cb(delta)
+                        except Exception:
+                            # Isolate disconnected/failing streaming clients so they never abort or fail peer requests in the batch.
+                            batch[idx].on_delta = None
 
                 has_stream = any(item.on_delta is not None for item in batch)
                 outs = generate(
@@ -159,6 +163,8 @@ class ByoRuntime:
 
         item = _PendingChat(req=req, prompt=prompt, on_delta=on_delta)
         with self._queue_lock:
+            if len(self._pending) >= max(self.max_batch_size * 4, 256):
+                raise RuntimeError("inference queue is full, retry later")
             self._pending.append(item)
             become_drainer = not self._draining
             if become_drainer:
@@ -211,6 +217,9 @@ class ByoRuntime:
         reqs = parse_embedding_batch(line.encode("utf-8"))
         encoding = str(body.get("encoding_format") or self.encoding_format)
         dims = body.get("dimensions", self.dimensions)
+        if dims is not None:
+            if isinstance(dims, bool) or not isinstance(dims, int) or dims < 1:
+                raise ValueError("dimensions must be a positive integer")
         with self.lock:
             out_lines = infer_embeddings(
                 self.tok,
@@ -261,6 +270,11 @@ class ByoRuntime:
 def make_handler(runtime: ByoRuntime):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30.0
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(30.0)
 
         def log_message(self, fmt, *args):
             return
@@ -386,60 +400,92 @@ def make_handler(runtime: ByoRuntime):
             model_id = str(body.get("model") or runtime.model_name)
             headers_sent = False
 
+            import queue
+
+            delta_q: queue.Queue[str | None] = queue.Queue(maxsize=512)
+            stream_broken = False
+
             def write_sse(data: str) -> None:
-                nonlocal headers_sent
-                if not headers_sent:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    headers_sent = True
-                    role_chunk = {
+                nonlocal headers_sent, stream_broken
+                if stream_broken:
+                    return
+                try:
+                    if not headers_sent:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        headers_sent = True
+                        role_chunk = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(role_chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except Exception:
+                    stream_broken = True
+
+            def on_delta(delta: str) -> None:
+                if stream_broken:
+                    return
+                try:
+                    delta_q.put_nowait(delta)
+                except queue.Full:
+                    pass
+
+            def drain_sse() -> None:
+                while True:
+                    d = delta_q.get()
+                    if d is None:
+                        break
+                    chunk = {
                         "id": cid,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model_id,
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        "choices": [{"index": 0, "delta": {"content": d}, "finish_reason": None}],
                     }
-                    self.wfile.write(f"data: {json.dumps(role_chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
-                self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
-                self.wfile.flush()
+                    write_sse(json.dumps(chunk, ensure_ascii=False))
 
-            def on_delta(delta: str) -> None:
-                chunk = {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                }
-                write_sse(json.dumps(chunk, ensure_ascii=False))
-
+            writer_thread = threading.Thread(target=drain_sse, daemon=True)
+            writer_thread.start()
             try:
                 res = runtime.chat_completion(body, on_delta=on_delta)
-                final_chunk = {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": res["model"],
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": res["choices"][0]["finish_reason"]}],
-                    "usage": res["usage"],
-                }
-                write_sse(json.dumps(final_chunk, ensure_ascii=False))
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                delta_q.put(None)
+                writer_thread.join(timeout=10.0)
+                if not stream_broken:
+                    final_chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": res["model"],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": res["choices"][0]["finish_reason"]}],
+                        "usage": res["usage"],
+                    }
+                    write_sse(json.dumps(final_chunk, ensure_ascii=False))
+                    if not stream_broken:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
             except ValueError as e:
+                delta_q.put(None)
+                writer_thread.join(timeout=2.0)
                 if not headers_sent:
                     self._send_error(400, str(e))
-                else:
+                elif not stream_broken:
                     write_sse(json.dumps({"error": {"message": str(e)}}, ensure_ascii=False))
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
             except Exception as e:
+                delta_q.put(None)
+                writer_thread.join(timeout=2.0)
                 if not headers_sent:
                     self._send_error(500, str(e), "server_error")
-                else:
+                elif not stream_broken:
                     write_sse(json.dumps({"error": {"message": str(e)}}, ensure_ascii=False))
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
@@ -448,5 +494,34 @@ def make_handler(runtime: ByoRuntime):
     return Handler
 
 
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    max_connections = 128
+
+    def __init__(self, server_address, RequestHandlerClass):
+        super().__init__(server_address, RequestHandlerClass)
+        self._conn_sem = threading.BoundedSemaphore(self.max_connections)
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except Exception:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
 def create_server(host: str, port: int, runtime: ByoRuntime) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), make_handler(runtime))
+    return _BoundedThreadingHTTPServer((host, port), make_handler(runtime))

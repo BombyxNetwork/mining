@@ -4,9 +4,11 @@ from .openai import Request
 
 
 def pick(logits: torch.Tensor, req: Request, gen: torch.Generator) -> int:
-    if req.temperature == 0:
+    if req.temperature < 1e-5:
         return int(logits.argmax())
-    probs, order = torch.softmax(logits.to(torch.float32) / req.temperature, dim=-1).sort(descending=True, stable=True)
+    scaled = logits.to(torch.float32)
+    scaled = (scaled - scaled.max()) / req.temperature
+    probs, order = torch.softmax(scaled, dim=-1).sort(descending=True, stable=True)
     probs = torch.where(probs.cumsum(-1) - probs < req.top_p, probs, 0.0)
     return int(order[torch.multinomial(probs, 1, generator=gen)])
 

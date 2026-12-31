@@ -92,10 +92,24 @@ class MiningBackend:
 
 class GemmLog:
 
-    def __init__(self):
+    def __init__(self, retain_history: bool = True, minable_fn=None):
+        self.retain_history = retain_history
+        self._minable_fn = minable_fn
         self.shapes: list[tuple[str, int, int, int]] = []
         self.entries: list[tuple[str, str, int, int, int]] = []
         self.phase: str = "prefill"
+        self.total_gemms: int = 0
+        self.minable_gemms: int = 0
+        self.total_macs: int = 0
+        self.minable_macs: int = 0
+        self.prefill_gemms: int = 0
+        self.decode_gemms: int = 0
+        self.prefill_macs: int = 0
+        self.decode_macs: int = 0
+        self.minable_prefill_gemms: int = 0
+        self.minable_decode_gemms: int = 0
+        self.minable_prefill_macs: int = 0
+        self.minable_decode_macs: int = 0
         self._lock = threading.Lock()
 
     def set_phase(self, phase: str):
@@ -103,9 +117,46 @@ class GemmLog:
             self.phase = phase
 
     def add(self, name: str, m: int, n: int, k: int):
+        macs = m * n * k
+        is_minable = bool(self._minable_fn(m, n, k)) if self._minable_fn is not None else False
         with self._lock:
-            self.shapes.append((name, m, n, k))
-            self.entries.append((self.phase, name, m, n, k))
+            if self.retain_history:
+                self.shapes.append((name, m, n, k))
+                self.entries.append((self.phase, name, m, n, k))
+            self.total_gemms += 1
+            self.total_macs += macs
+            if is_minable:
+                self.minable_gemms += 1
+                self.minable_macs += macs
+            if self.phase == "decode":
+                self.decode_gemms += 1
+                self.decode_macs += macs
+                if is_minable:
+                    self.minable_decode_gemms += 1
+                    self.minable_decode_macs += macs
+            else:
+                self.prefill_gemms += 1
+                self.prefill_macs += macs
+                if is_minable:
+                    self.minable_prefill_gemms += 1
+                    self.minable_prefill_macs += macs
+
+    def summary(self) -> dict:
+        with self._lock:
+            return {
+                "int7_gemms": self.total_gemms,
+                "minable_gemms": self.minable_gemms,
+                "int7_macs": self.total_macs,
+                "minable_macs": self.minable_macs,
+                "prefill_gemms": self.prefill_gemms,
+                "decode_gemms": self.decode_gemms,
+                "prefill_macs": self.prefill_macs,
+                "decode_macs": self.decode_macs,
+                "minable_prefill_gemms": self.minable_prefill_gemms,
+                "minable_decode_gemms": self.minable_decode_gemms,
+                "minable_prefill_macs": self.minable_prefill_macs,
+                "minable_decode_macs": self.minable_decode_macs,
+            }
 
 
 class Int7Linear(nn.Module):
