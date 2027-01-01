@@ -64,8 +64,8 @@ class ByoRuntime:
         self.max_body_bytes = max_body_bytes
         self.lock = threading.Lock()
         self._queue_lock = threading.Lock()
+        self._queue_cv = threading.Condition(self._queue_lock)
         self._pending: list[_PendingChat] = []
-        self._draining = False
         self._batch_stats = {
             "batch_window_ms": self.batch_window_ms,
             "max_batch_size": self.max_batch_size,
@@ -74,6 +74,24 @@ class ByoRuntime:
             "max_observed_batch": 0,
             "minable_decode_batches": 0,
         }
+        self._drainer_thread = threading.Thread(target=self._drain_loop, daemon=True)
+        self._drainer_thread.start()
+
+    def _drain_loop(self) -> None:
+        while True:
+            with self._queue_cv:
+                while not self._pending:
+                    self._queue_cv.wait()
+                if self.batch_window_ms > 0 and len(self._pending) < self.max_batch_size:
+                    deadline = time.monotonic() + self.batch_window_ms / 1000.0
+                    while len(self._pending) < self.max_batch_size:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._queue_cv.wait(timeout=rem)
+                batch = self._pending[: self.max_batch_size]
+                del self._pending[: self.max_batch_size]
+            self._execute_chat_batch(batch)
 
     def _eos(self) -> set[int]:
         gen_cfg = getattr(self.model, "generation_config", None)
@@ -162,40 +180,13 @@ class ByoRuntime:
             raise ValueError(f"{len(prompt)} prompt tokens + {req.max_out} output tokens > {context}")
 
         item = _PendingChat(req=req, prompt=prompt, on_delta=on_delta)
-        with self._queue_lock:
+        with self._queue_cv:
             if len(self._pending) >= max(self.max_batch_size * 4, 256):
                 raise RuntimeError("inference queue is full, retry later")
             self._pending.append(item)
-            become_drainer = not self._draining
-            if become_drainer:
-                self._draining = True
+            self._queue_cv.notify()
 
-        if become_drainer:
-            try:
-                while True:
-                    if self.batch_window_ms > 0:
-                        deadline = time.monotonic() + self.batch_window_ms / 1000.0
-                        while True:
-                            with self._queue_lock:
-                                if len(self._pending) >= self.max_batch_size:
-                                    break
-                            rem = deadline - time.monotonic()
-                            if rem <= 0:
-                                break
-                            time.sleep(min(0.002, rem))
-                    with self._queue_lock:
-                        if not self._pending:
-                            self._draining = False
-                            break
-                        batch = self._pending[: self.max_batch_size]
-                        del self._pending[: self.max_batch_size]
-                    self._execute_chat_batch(batch)
-            except BaseException:
-                with self._queue_lock:
-                    self._draining = False
-                raise
-        else:
-            item.done.wait()
+        item.done.wait()
 
         if item.error is not None:
             raise item.error

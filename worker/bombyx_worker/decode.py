@@ -25,13 +25,15 @@ def safe_stream_prefix(text: str, stop: tuple[str, ...]) -> str:
         end -= 1
     safe = text[:end]
     if stop and safe:
+        max_len = max((len(s) for s in stop), default=0)
+        tail = safe[-max_len:] if max_len > 1 else ""
         hold = 0
         for s in stop:
-            if not s:
+            if len(s) <= 1:
                 continue
-            max_k = min(len(safe), len(s) - 1)
+            max_k = min(len(tail), len(s) - 1)
             for k in range(max_k, hold, -1):
-                if safe.endswith(s[:k]):
+                if tail.endswith(s[:k]):
                     hold = k
                     break
         if hold:

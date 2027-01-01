@@ -71,6 +71,10 @@ def parse_request(line: bytes, max_output_tokens: int) -> Request:
     stop = [stop] if isinstance(stop, str) else stop
     if not isinstance(stop, list) or any(not isinstance(s, str) for s in stop):
         raise ValueError("stop must be a string or an array of strings")
+    if len(stop) > 4:
+        raise ValueError("stop may contain at most 4 sequences")
+    if any(len(s) > 128 for s in stop):
+        raise ValueError("each stop sequence must be at most 128 characters")
     temperature, top_p, seed = body.get("temperature", 0), body.get("top_p", 1), body.get("seed", 0)
     if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
         raise ValueError("temperature must be in 0..=2")

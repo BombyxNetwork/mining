@@ -67,10 +67,13 @@ ensure_key() {
   mkdir -p "$(dirname "$key_path")"
   if [ ! -f "$key_path" ]; then
     python3 - "$key_path" <<'PY'
-import os, pathlib, secrets, sys
-p = pathlib.Path(sys.argv[1])
-p.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
-os.chmod(p, 0o600)
+import os, secrets, sys
+p = sys.argv[1]
+fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+try:
+    os.write(fd, (secrets.token_hex(32) + "\n").encode("utf-8"))
+finally:
+    os.close(fd)
 print(f"[mac] generated new prover login key at {p} (0600)")
 PY
   fi
@@ -104,7 +107,11 @@ resolve_model() {
       local out="$CACHE/models/qwen3.5-0.8b-v2"
       if [ ! -f "$out/model.safetensors" ]; then
         echo "[model] downloading $HF_V2_08B@v2 -> $out" >&2
-        "$VENV/bin/python3" -c "from huggingface_hub import snapshot_download; snapshot_download('$HF_V2_08B', revision='v2', local_dir='$out', allow_patterns=['*.json','model*.safetensors','*.txt','*.jinja'], ignore_patterns=['*.bxm','smoothquant*'])"
+        "$VENV/bin/python3" - "$HF_V2_08B" "$out" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(sys.argv[1], revision="v2", local_dir=sys.argv[2], allow_patterns=["*.json", "model*.safetensors", "*.txt", "*.jinja"], ignore_patterns=["*.bxm", "smoothquant*"])
+PY
       fi
       echo "$out"
       ;;
@@ -112,7 +119,11 @@ resolve_model() {
       local out="$CACHE/models/qwen3.5-4b-v2"
       if [ ! -f "$out/model.safetensors" ]; then
         echo "[model] downloading $HF_V2_4B@v2 -> $out" >&2
-        "$VENV/bin/python3" -c "from huggingface_hub import snapshot_download; snapshot_download('$HF_V2_4B', revision='v2', local_dir='$out', allow_patterns=['*.json','model*.safetensors','*.txt','*.jinja'], ignore_patterns=['*.bxm','smoothquant*'])"
+        "$VENV/bin/python3" - "$HF_V2_4B" "$out" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(sys.argv[1], revision="v2", local_dir=sys.argv[2], allow_patterns=["*.json", "model*.safetensors", "*.txt", "*.jinja"], ignore_patterns=["*.bxm", "smoothquant*"])
+PY
       fi
       echo "$out"
       ;;
@@ -125,7 +136,11 @@ resolve_model() {
         local out="$CACHE/models/$slug"
         if [ ! -d "$out" ]; then
           echo "[model] downloading $spec -> $out" >&2
-          "$VENV/bin/python3" -c "from huggingface_hub import snapshot_download; snapshot_download('$spec', local_dir='$out', allow_patterns=['*.json','*.safetensors','*.txt','*.jinja'])"
+          "$VENV/bin/python3" - "$spec" "$out" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(sys.argv[1], local_dir=sys.argv[2], allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja"])
+PY
         fi
         echo "$out"
       fi

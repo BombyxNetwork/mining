@@ -179,9 +179,9 @@ def read_manifest(model_dir: str) -> dict:
 
 def run(args) -> int:
     raw = sys.stdin.buffer.read()
-    endpoint = detect_endpoint(raw)
     manifest = read_manifest(args.model)
     try:
+        endpoint = detect_endpoint(raw)
         if endpoint == EMBEDDING_ENDPOINT:
             reqs = parse_embedding_batch(raw)
             kind = "embedding"
